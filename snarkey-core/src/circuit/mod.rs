@@ -1,6 +1,8 @@
-//! Circuits: the encryption gadget, a standalone demo circuit around it, and proving.
+//! Circuits: the encryption gadget, key agreement with the revoker, a standalone
+//! circuit combining them, and proving.
 
 pub(crate) mod add_chip;
 pub mod demo;
+pub mod dh;
 pub mod gadget;
 pub mod proving;
