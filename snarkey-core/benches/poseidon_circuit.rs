@@ -10,7 +10,7 @@ use halo2_proofs::poly::commitment::Params;
 use halo2_proofs::transcript::{Blake2bRead, Blake2bWrite, Challenge255};
 use halo2_proofs::{circuit::Value, pasta::Fp};
 use rand::rngs::OsRng;
-use snarkey::poseidon_circuit::{HashCircuit, PoseidonSpec};
+use snarkey_core::circuit::poseidon_circuit::{HashCircuit, PoseidonSpec};
 
 const K: u32 = 8;
 
