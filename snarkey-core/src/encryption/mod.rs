@@ -9,7 +9,8 @@
 //! `H` is Poseidon `P128Pow5T3` with `ConstantLength<2>`, identical to the circuit.
 
 use halo2_gadgets::poseidon::primitives::{ConstantLength, Hash, P128Pow5T3};
-use halo2_proofs::pasta::Fp;
+use halo2_proofs::{arithmetic::Field, pasta::Fp};
+use rand::{CryptoRng, RngCore};
 
 /// `H(a, b)`: Poseidon `P128Pow5T3`, `ConstantLength<2>`.
 pub fn hash2(a: Fp, b: Fp) -> Fp {
@@ -20,6 +21,20 @@ pub fn hash2(a: Fp, b: Fp) -> Fp {
 pub fn keystream(key: Fp, nonce: Fp, n: usize) -> Vec<Fp> {
     let seed = hash2(key, nonce);
     (0..n).map(|i| hash2(seed, Fp::from(i as u64))).collect()
+}
+
+/// Samples a nonce uniformly from the field.
+///
+/// With uniform nonces, the chance that any two of `q` encryptions under one key share
+/// a nonce is about `q^2 / 2^255`.
+pub fn random_nonce(rng: impl RngCore + CryptoRng) -> Fp {
+    Fp::random(rng)
+}
+
+/// Encrypts `message` under `key` with a fresh uniform nonce; returns `(nonce, ciphertext)`.
+pub fn encrypt(key: Fp, message: &[Fp], rng: impl RngCore + CryptoRng) -> (Fp, Vec<Fp>) {
+    let nonce = random_nonce(rng);
+    (nonce, encrypt_with_nonce(key, nonce, message))
 }
 
 /// Encrypts `message` under `key` with the given `nonce`.
@@ -46,8 +61,19 @@ pub fn decrypt(key: Fp, nonce: Fp, ciphertext: &[Fp]) -> Vec<Fp> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use halo2_proofs::arithmetic::Field;
     use rand::rngs::OsRng;
+
+    #[test]
+    fn encryptions_of_the_same_message_differ() {
+        let key = Fp::random(OsRng);
+        let message = [Fp::from(7), Fp::from(8)];
+        let (n1, c1) = encrypt(key, &message, OsRng);
+        let (n2, c2) = encrypt(key, &message, OsRng);
+        assert_ne!(n1, n2);
+        assert_ne!(c1, c2);
+        assert_eq!(decrypt(key, n1, &c1), message);
+        assert_eq!(decrypt(key, n2, &c2), message);
+    }
 
     #[test]
     fn round_trip() {

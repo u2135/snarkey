@@ -2,13 +2,16 @@
 //!
 //! Public inputs, in one instance column:
 //!
-//! | row | value |
-//! |-----|-------|
-//! | `i` | `c_i` for `i = 0..N` |
+//! | row     | value                    |
+//! |---------|--------------------------|
+//! | `0`     | `nonce`                  |
+//! | `1 + i` | `c_i` for `i = 0..N`     |
 //!
-//! Private witnesses: the key, the nonce and the message.
+//! Private witnesses: the key and the message. The nonce is read from the instance
+//! column, so the proof is bound to the published nonce: a prover cannot prove with one
+//! nonce and publish another.
 //!
-//! On its own this statement is vacuous: for any public `c` and any key and nonce,
+//! On its own this statement is vacuous: for any public nonce and `c` and any key,
 //! `m = c - pad` is a valid witness. The demo exists to size, benchmark and test the
 //! gadget. A meaningful statement comes from an outer circuit that constrains the message
 //! cells elsewhere and passes them in (see `tests/composition.rs`).
@@ -16,7 +19,7 @@
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
     pasta::Fp,
-    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Instance},
+    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Fixed, Instance},
 };
 
 use halo2_proofs::{pasta::vesta, plonk::VerifyingKey, poly::commitment::Params};
@@ -30,14 +33,14 @@ pub struct EncryptionConfig {
     encrypt: EncryptConfig,
     witness: Column<Advice>,
     instance: Column<Instance>,
+    constants: Column<Fixed>,
 }
 
 /// Constrains the public `c_0..c_{N-1}` to be the encryption of the witnessed message
-/// under the witnessed key and nonce. See the module documentation for what this proves.
+/// under the witnessed key and the public nonce. See the module documentation for what this proves.
 #[derive(Clone, Debug)]
 pub struct EncryptionCircuit<const N: usize> {
     pub key: Value<Fp>,
-    pub nonce: Value<Fp>,
     pub message: Value<[Fp; N]>,
 }
 
@@ -45,7 +48,6 @@ impl<const N: usize> Default for EncryptionCircuit<N> {
     fn default() -> Self {
         Self {
             key: Value::unknown(),
-            nonce: Value::unknown(),
             message: Value::unknown(),
         }
     }
@@ -53,25 +55,29 @@ impl<const N: usize> Default for EncryptionCircuit<N> {
 
 impl<const N: usize> EncryptionCircuit<N> {
     /// Number of public inputs.
-    pub const INSTANCE_LEN: usize = N;
+    pub const INSTANCE_LEN: usize = 1 + N;
 
-    /// Smallest `k` (circuit has `2^k` rows) that fits `N` message elements.
-    pub const fn k() -> u32 {
-        // Measured layout (SimpleFloorPlanner): 43 rows per message element (one Poseidon
-        // permutation, the counter and the addition) plus 45 rows for the seed hash,
-        // witness loading and blinding. Checked at the power-of-two crossings in
-        // `k_is_tight_enough`.
-        let rows = 43 * N + 45;
-        let mut k = 0;
-        while (1usize << k) < rows {
-            k += 1;
-        }
-        k
+    /// Row of the nonce in the instance column.
+    pub const NONCE_ROW: usize = 0;
+
+    /// Row of `c_i` in the instance column.
+    pub const fn ciphertext_row(i: usize) -> usize {
+        1 + i
     }
 
-    /// The public inputs for a ciphertext, in instance-column order.
-    pub fn instance(ciphertext: &[Fp; N]) -> Vec<Fp> {
-        ciphertext.to_vec()
+    /// Smallest `k` (circuit has `2^k` rows) that fits `N` message elements, measured
+    /// by laying out the circuit (see [`proving::min_k`]).
+    pub fn k() -> u32 {
+        proving::min_k(&Self::default(), |config| vec![config.constants])
+            .expect("the demo circuit lays out without witnesses")
+    }
+
+    /// The public inputs for a nonce and ciphertext, in instance-column order.
+    pub fn instance(nonce: Fp, ciphertext: &[Fp; N]) -> Vec<Fp> {
+        let mut instance = Vec::with_capacity(Self::INSTANCE_LEN);
+        instance.push(nonce);
+        instance.extend_from_slice(ciphertext);
+        instance
     }
 
     /// Verifies a proof for this circuit shape, checking the instance length.
@@ -109,6 +115,7 @@ impl<const N: usize> Circuit<Fp> for EncryptionCircuit<N> {
             encrypt: EncryptChip::configure(meta, state, partial_sbox, rc_a, rc_b),
             witness,
             instance,
+            constants: rc_b[0],
         }
     }
 
@@ -117,7 +124,13 @@ impl<const N: usize> Circuit<Fp> for EncryptionCircuit<N> {
             || "load witnesses",
             |mut region| {
                 let key = region.assign_advice(|| "key", config.witness, 0, || self.key)?;
-                let nonce = region.assign_advice(|| "nonce", config.witness, 1, || self.nonce)?;
+                let nonce = region.assign_advice_from_instance(
+                    || "nonce",
+                    config.instance,
+                    Self::NONCE_ROW,
+                    config.witness,
+                    1,
+                )?;
                 let message = (0..N)
                     .map(|i| {
                         region.assign_advice(
@@ -136,7 +149,7 @@ impl<const N: usize> Circuit<Fp> for EncryptionCircuit<N> {
         let ciphertext = chip.encrypt(layouter.namespace(|| "encrypt"), &key, &nonce, &message)?;
 
         for (i, c_i) in ciphertext.iter().enumerate() {
-            layouter.constrain_instance(c_i.cell(), config.instance, i)?;
+            layouter.constrain_instance(c_i.cell(), config.instance, Self::ciphertext_row(i))?;
         }
         Ok(())
     }
@@ -151,17 +164,13 @@ mod tests {
 
     fn case<const N: usize>() -> (EncryptionCircuit<N>, Vec<Fp>) {
         let key = Fp::random(OsRng);
-        let nonce = Fp::random(OsRng);
         let message = [(); N].map(|_| Fp::random(OsRng));
-        let ct: [Fp; N] = encryption::encrypt_with_nonce(key, nonce, &message)
-            .try_into()
-            .unwrap();
+        let (nonce, ct) = encryption::encrypt(key, &message, OsRng);
         let circuit = EncryptionCircuit {
             key: Value::known(key),
-            nonce: Value::known(nonce),
             message: Value::known(message),
         };
-        (circuit, EncryptionCircuit::<N>::instance(&ct))
+        (circuit, EncryptionCircuit::<N>::instance(nonce, &ct.try_into().unwrap()))
     }
 
     fn mock<const N: usize>(circuit: &EncryptionCircuit<N>, instance: Vec<Fp>) -> bool {
@@ -187,8 +196,9 @@ mod tests {
 
     #[test]
     fn k_is_tight_enough() {
-        // k() must fit, and k() - 1 must not, including at the power-of-two crossings
-        // of 43 N + 45 (N = 4/5, 10/11, 22/23, 46/47, 93/94).
+        // k() must fit and k() - 1 must not. The layout uses 43 N + 41 rows and halo2
+        // reserves 6 more, so the crossings are at N = 94/95 and 760/761 (where a fitted
+        // 43 N + 45 undersized).
         fn check<const N: usize>() {
             let (circuit, instance) = case::<N>();
             let k = EncryptionCircuit::<N>::k();
@@ -202,20 +212,26 @@ mod tests {
         check::<1>();
         check::<4>();
         check::<5>();
-        check::<10>();
-        check::<11>();
-        check::<22>();
-        check::<23>();
-        check::<46>();
-        check::<47>();
-        check::<93>();
         check::<94>();
+        check::<95>();
+        check::<760>();
+        check::<761>();
+        assert_eq!(EncryptionCircuit::<760>::k(), 15);
+        assert_eq!(EncryptionCircuit::<761>::k(), 16);
     }
 
     #[test]
     fn rejects_wrong_ciphertext() {
         let (circuit, mut instance) = case::<3>();
         instance[1] += Fp::one();
+        assert!(!mock(&circuit, instance));
+    }
+
+    #[test]
+    fn rejects_other_nonce() {
+        // Same key, message and ciphertext, but a different published nonce.
+        let (circuit, mut instance) = case::<2>();
+        instance[EncryptionCircuit::<2>::NONCE_ROW] += Fp::one();
         assert!(!mock(&circuit, instance));
     }
 

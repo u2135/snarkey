@@ -3,20 +3,18 @@ use criterion::{criterion_group, criterion_main, Criterion};
 use halo2_proofs::{arithmetic::Field, circuit::Value, pasta::Fp};
 use rand::rngs::OsRng;
 use snarkey_core::circuit::{demo::EncryptionCircuit, proving};
-use snarkey_core::encryption::encrypt_with_nonce;
+use snarkey_core::encryption::encrypt;
 
 fn bench<const N: usize>(c: &mut Criterion) {
     let k = EncryptionCircuit::<N>::k();
     let (params, pk) = proving::setup(k, &EncryptionCircuit::<N>::default()).unwrap();
 
     let key = Fp::random(OsRng);
-    let nonce = Fp::random(OsRng);
     let message = [(); N].map(|_| Fp::random(OsRng));
-    let ct: [Fp; N] = encrypt_with_nonce(key, nonce, &message).try_into().unwrap();
-    let instance = EncryptionCircuit::<N>::instance(&ct);
+    let (nonce, ct) = encrypt(key, &message, OsRng);
+    let instance = EncryptionCircuit::<N>::instance(nonce, &ct.try_into().unwrap());
     let circuit = EncryptionCircuit {
         key: Value::known(key),
-        nonce: Value::known(nonce),
         message: Value::known(message),
     };
 

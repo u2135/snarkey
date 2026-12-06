@@ -8,8 +8,13 @@
 use std::fmt;
 
 use halo2_proofs::{
+    circuit::Value,
     pasta::{vesta, Fp},
-    plonk::{self, create_proof, verify_proof, Circuit, ProvingKey, SingleVerifier, VerifyingKey},
+    plonk::{
+        self, create_proof, verify_proof, Advice, Any, Assigned, Assignment, Circuit, Column,
+        ConstraintSystem, Fixed, FloorPlanner, Instance, ProvingKey, Selector, SingleVerifier,
+        VerifyingKey,
+    },
     poly::commitment::Params,
     transcript::{Blake2bRead, Blake2bWrite, Challenge255},
 };
@@ -41,6 +46,115 @@ impl fmt::Display for VerifyError {
 }
 
 impl std::error::Error for VerifyError {}
+
+/// Records the highest row the floor planner touches; assigns nothing.
+struct RowCounter {
+    max_row: Option<usize>,
+}
+
+impl RowCounter {
+    fn touch(&mut self, row: usize) {
+        self.max_row = Some(self.max_row.map_or(row, |m| m.max(row)));
+    }
+}
+
+impl Assignment<Fp> for RowCounter {
+    fn enter_region<NR, N>(&mut self, _: N)
+    where
+        NR: Into<String>,
+        N: FnOnce() -> NR,
+    {
+    }
+
+    fn exit_region(&mut self) {}
+
+    fn enable_selector<A, AR>(&mut self, _: A, _: &Selector, row: usize) -> Result<(), plonk::Error>
+    where
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+        self.touch(row);
+        Ok(())
+    }
+
+    fn query_instance(&self, _: Column<Instance>, _: usize) -> Result<Value<Fp>, plonk::Error> {
+        Ok(Value::unknown())
+    }
+
+    fn assign_advice<V, VR, A, AR>(
+        &mut self,
+        _: A,
+        _: Column<Advice>,
+        row: usize,
+        _: V,
+    ) -> Result<(), plonk::Error>
+    where
+        V: FnOnce() -> Value<VR>,
+        VR: Into<Assigned<Fp>>,
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+        self.touch(row);
+        Ok(())
+    }
+
+    fn assign_fixed<V, VR, A, AR>(
+        &mut self,
+        _: A,
+        _: Column<Fixed>,
+        row: usize,
+        _: V,
+    ) -> Result<(), plonk::Error>
+    where
+        V: FnOnce() -> Value<VR>,
+        VR: Into<Assigned<Fp>>,
+        A: FnOnce() -> AR,
+        AR: Into<String>,
+    {
+        self.touch(row);
+        Ok(())
+    }
+
+    fn copy(&mut self, _: Column<Any>, l: usize, _: Column<Any>, r: usize) -> Result<(), plonk::Error> {
+        self.touch(l);
+        self.touch(r);
+        Ok(())
+    }
+
+    fn fill_from_row(&mut self, _: Column<Fixed>, _: usize, _: Value<Assigned<Fp>>) -> Result<(), plonk::Error> {
+        // Fills unused table rows with a default; does not extend the layout.
+        Ok(())
+    }
+
+    fn push_namespace<NR, N>(&mut self, _: N)
+    where
+        NR: Into<String>,
+        N: FnOnce() -> NR,
+    {
+    }
+
+    fn pop_namespace(&mut self, _: Option<String>) {}
+}
+
+/// Smallest `k` such that `circuit` fits in `2^k` rows, found by laying it out with its
+/// own floor planner (no witnesses needed) and adding the rows halo2 reserves for
+/// blinding.
+///
+/// `constants` must return the fixed columns the circuit passed to
+/// `meta.enable_constant`, in the same order (halo2 does not expose them).
+pub fn min_k<C: Circuit<Fp>>(
+    circuit: &C,
+    constants: impl FnOnce(&C::Config) -> Vec<Column<Fixed>>,
+) -> Result<u32, plonk::Error> {
+    let mut cs = ConstraintSystem::default();
+    let config = C::configure(&mut cs);
+    let constants = constants(&config);
+    let mut counter = RowCounter { max_row: None };
+    C::FloorPlanner::synthesize(&mut counter, circuit, config, constants)?;
+    let used = counter.max_row.map_or(0, |m| m + 1);
+    let needed = (used + cs.blinding_factors() + 1).max(cs.minimum_rows());
+    Ok(needed.next_power_of_two().trailing_zeros())
+}
 
 /// Transparent commitment parameters for circuits of `2^k` rows.
 pub fn params(k: u32) -> Params<vesta::Affine> {

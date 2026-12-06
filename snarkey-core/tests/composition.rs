@@ -1,14 +1,12 @@
 //! The gadget used from an outer circuit, and known-answer vectors.
 
-use std::panic::{catch_unwind, AssertUnwindSafe};
-
 use group::ff::PrimeField;
 use halo2_proofs::{
     arithmetic::Field,
     circuit::{Layouter, SimpleFloorPlanner, Value},
     dev::MockProver,
     pasta::Fp,
-    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Instance, Selector},
+    plonk::{Advice, Any, Circuit, Column, ConstraintSystem, Error, Instance, Selector},
     poly::Rotation,
 };
 use rand::rngs::OsRng;
@@ -136,6 +134,8 @@ impl<const CONSTANTS: bool, const EQUALITY: bool> Circuit<Fp> for Outer<CONSTANT
 }
 
 const OUTER_K: u32 = 9;
+/// `[nonce, H(key, key), c(x), c(x2), c'(x2)]`.
+const OUTER_INSTANCE_LEN: usize = 5;
 
 fn outer_case<const C: bool, const E: bool>() -> (Outer<C, E>, Vec<Fp>, Fp) {
     let (key, key2, nonce, x) = (
@@ -172,7 +172,7 @@ fn gadget_composes_into_outer_circuit() {
 
     let (params, pk) = proving::setup(OUTER_K, &Outer::<true, true>::default()).unwrap();
     let proof = proving::prove(&params, &pk, circuit, &instance, OsRng).unwrap();
-    proving::verify(&params, pk.get_vk(), instance.len(), &instance, &proof).unwrap();
+    proving::verify(&params, pk.get_vk(), OUTER_INSTANCE_LEN, &instance, &proof).unwrap();
 }
 
 #[test]
@@ -195,15 +195,15 @@ fn outer_constraint_reaches_the_ciphertext() {
 #[test]
 fn missing_constant_column_fails_loudly() {
     let (circuit, instance, _) = outer_case::<false, true>();
-    let mock = catch_unwind(AssertUnwindSafe(|| MockProver::run(OUTER_K, &circuit, vec![instance])));
-    assert!(!matches!(mock, Ok(Ok(_))), "MockProver accepted a circuit without a constant column");
-    let keygen = catch_unwind(|| proving::setup(OUTER_K, &Outer::<false, true>::default()));
-    assert!(!matches!(keygen, Ok(Ok(_))), "keygen accepted a circuit without a constant column");
+    let mock = MockProver::run(OUTER_K, &circuit, vec![instance]);
+    assert!(matches!(mock, Err(Error::NotEnoughColumnsForConstants)), "{mock:?}");
+    let keygen = proving::setup(OUTER_K, &Outer::<false, true>::default());
+    assert!(matches!(keygen, Err(Error::NotEnoughColumnsForConstants)));
 }
 
 #[test]
 fn missing_equality_on_caller_column_fails_loudly() {
     let (circuit, instance, _) = outer_case::<true, false>();
-    let mock = catch_unwind(AssertUnwindSafe(|| MockProver::run(OUTER_K, &circuit, vec![instance])));
-    assert!(!matches!(mock, Ok(Ok(_))), "MockProver accepted a copy from a column without equality");
+    let mock = MockProver::run(OUTER_K, &circuit, vec![instance]);
+    assert!(matches!(mock, Err(Error::ColumnNotInPermutation(c)) if c.column_type() == &Any::Advice), "{mock:?}");
 }
