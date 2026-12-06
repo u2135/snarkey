@@ -8,15 +8,20 @@ CPA-secure zk-friendly encryption, developed during ZK Hack Kraków 2024.
 We base the algorithm on the assumption that the zk-friendly hash function Poseidon is pseudorandom. 
 However, the use of the hash function is black-box and any other zk-friendly pseudorandom function could be used in its place.
 
-To compute $\mathsf{Enc}(k, m)$, where $k \in \mathbb{F}, m \in \mathbb{F}$:
-1. Sample $\mathsf{nonce} \leftarrow_\\$ \mathbb{F}$
-2. Compute $\mathsf{pad} := H(k, \mathsf{nonce})$
-3. Output the ciphertext $\mathsf{pad} + m$
-
-In the general case of encrypting a vector $m \in \mathbb{F}^n, k \in \mathbb{F}$, we define $\mathsf{Enc}(k,m)$ in the following way:
-1. Sample $\mathsf{nonce} \leftarrow_\\$ \mathbb{F}$
+To compute $\mathsf{Enc}(k, m)$ for $k \in \mathbb{F}$ and $m = (m_0, \dots, m_{n-1}) \in \mathbb{F}^n$:
+1. Take a nonce $\mathsf{nonce} \in \mathbb{F}$ that is never reused under $k$
 2. Compute $\mathsf{seed} := H(k, \mathsf{nonce})$
-3. For $i := 1, \dots, n$, compute $\mathsf{pad}_i := H(\mathsf{seed}, i)$
-4. Output the ciphertext $\left(\mathsf{pad}_1 + m_1, \dots, \mathsf{pad}_n + m_n\right)$
+3. For $i := 0, \dots, n-1$, compute $\mathsf{pad}_i := H(\mathsf{seed}, i)$
+4. Output the ciphertext $\left(m_0 + \mathsf{pad}_0, \dots, m_{n-1} + \mathsf{pad}_{n-1}\right)$
+
+CPA security assumes the nonce is never reused under a key; the circuit does not enforce this (the nonce is a private witness of the demo circuit for now).
+
+The same scheme is used for every $n$, including $n = 1$. $H$ is Poseidon with the `P128Pow5T3` parameters (width 3, rate 2) and `ConstantLength<2>`, as in `halo2_gadgets`.
+
+## Code
+- `snarkey_core::circuit::gadget::EncryptChip`: the in-circuit gadget. It takes the caller's cells for the key, the nonce and the message and returns the ciphertext cells, so an outer circuit can encrypt its own witnesses.
+- `snarkey_core::circuit::demo::EncryptionCircuit<N>`: a standalone circuit around the gadget, with `k()` giving the smallest circuit size for `N` elements. On its own its statement is vacuous (any ciphertext has some message); it is meaningful once an outer circuit constrains the message, as in `snarkey-core/tests/composition.rs`.
+- `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup).
+- `snarkey_core::encryption`: the native reference implementation.
 
 This algorithm is very similar to the one published by [AlephZero](https://docs.alephzero.org/aleph-zero/protocol-details/shielder/snark-friendly-symmetric-encryption), however, we arrived at it independently.

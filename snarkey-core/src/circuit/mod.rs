@@ -1,4 +1,6 @@
-pub mod encryption_circuit;
-pub mod add_chip;
-pub mod poseidon_circuit;
-// You can add more modules if needed...
+//! Circuits: the encryption gadget, a standalone demo circuit around it, and proving.
+
+pub(crate) mod add_chip;
+pub mod demo;
+pub mod gadget;
+pub mod proving;

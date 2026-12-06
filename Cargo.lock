@@ -790,7 +790,6 @@ name = "snarkey-core"
 version = "0.1.0"
 dependencies = [
  "criterion",
- "either",
  "group",
  "halo2_gadgets",
  "halo2_proofs",
