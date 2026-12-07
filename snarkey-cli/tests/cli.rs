@@ -7,8 +7,9 @@
 
 use std::{
     fs,
+    io::Write,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
@@ -41,12 +42,23 @@ impl Drop for TempDir {
     }
 }
 
-fn run(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_snarkey-cli")).args(args).output().unwrap()
+/// Runs the binary with `stdin` as its standard input.
+fn run_in(args: &[&str], stdin: &[u8]) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snarkey-cli"))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The binary may stop reading early (an oversized input), so a broken pipe is fine;
+    // the exit status and stderr show what happened.
+    let _ = child.stdin.take().unwrap().write_all(stdin);
+    child.wait_with_output().unwrap()
 }
 
-fn ok(args: &[&str]) -> String {
-    let output = run(args);
+fn ok_in(args: &[&str], stdin: &[u8]) -> String {
+    let output = run_in(args, stdin);
     assert!(
         output.status.success(),
         "{args:?} failed: {}",
@@ -55,17 +67,27 @@ fn ok(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// Asserts a runtime rejection (exit status 1) whose message contains `expected`.
-fn rejects(args: &[&str], expected: &str) {
-    let output = run(args);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+fn ok(args: &[&str]) -> String {
+    ok_in(args, b"")
+}
+
+/// Asserts a runtime rejection (exit status 1) whose message contains `expected`, and
+/// returns the message.
+fn rejects_in(args: &[&str], stdin: &[u8], expected: &str) -> String {
+    let output = run_in(args, stdin);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
     assert_eq!(output.status.code(), Some(1), "{args:?}: {stderr}");
     assert!(stderr.contains(expected), "{args:?}: expected {expected:?}, got {stderr}");
+    stderr
+}
+
+fn rejects(args: &[&str], expected: &str) -> String {
+    rejects_in(args, b"", expected)
 }
 
 /// Asserts a usage error from the argument parser (exit status 2).
 fn usage_error(args: &[&str]) {
-    let output = run(args);
+    let output = run_in(args, b"");
     assert_eq!(
         output.status.code(),
         Some(2),
@@ -182,6 +204,44 @@ fn text_round_trips_and_is_escaped() {
     rejects(&["decrypt", "--sk-file", path(&sk), "--text", path(&not_utf8)], "not UTF-8");
 }
 
+/// The inputs that keep the plaintext and the secret key out of the command line.
+#[test]
+fn inputs_from_stdin_and_files_round_trip() {
+    let dir = TempDir::new();
+    let (pk, sk) = keygen(&dir, "revoker.key");
+
+    // Text from stdin is taken byte for byte: its trailing newline is part of the
+    // message, and decrypt prints its own after it.
+    let ct = dir.join("stdin-text.txt");
+    ok_in(&["encrypt", "--pk", &pk, "--out", path(&ct), "--text-file", "-"], b"from stdin\n");
+    assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), "--text", path(&ct)]), "from stdin\n\n");
+
+    // Text from a file, decrypted with the secret key from stdin.
+    let plain = dir.join("plain.txt");
+    fs::write(&plain, "-from a file, rev\u{f6}ker").unwrap();
+    let ct = dir.join("file-text.txt");
+    ok(&["encrypt", "--pk", &pk, "--out", path(&ct), "--text-file", path(&plain)]);
+    assert_eq!(
+        ok_in(&["decrypt", "--sk-file", "-", "--text", path(&ct)], &fs::read(&sk).unwrap()),
+        "-from a file, rev\u{f6}ker\n"
+    );
+
+    // Message elements from stdin and from a file, separated by any whitespace.
+    let ct = dir.join("stdin-elements.txt");
+    ok_in(&["encrypt", "--pk", &pk, "--out", path(&ct), "--message-file", "-"], b"42\n 7\t0x1234abcd\n");
+    assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), path(&ct)]), "42\n7\n305441741\n");
+    let elements = dir.join("elements");
+    fs::write(&elements, "5 6").unwrap();
+    let ct = dir.join("file-elements.txt");
+    ok(&["encrypt", "--pk", &pk, "--out", path(&ct), "--message-file", path(&elements)]);
+    assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), path(&ct)]), "5\n6\n");
+
+    // `--text -` is still the one-character text: only the file options read stdin.
+    let ct = dir.join("dash.txt");
+    ok_in(&["encrypt", "--pk", &pk, "--out", path(&ct), "--text", "-"], b"not this");
+    assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), "--text", path(&ct)]), "-\n");
+}
+
 #[test]
 fn largest_messages_work() {
     let dir = TempDir::new();
@@ -198,6 +258,38 @@ fn largest_messages_work() {
     let ct_text = dir.join("ct-text.txt");
     ok(&["encrypt", "--pk", &pk, "--out", path(&ct_text), "--text", &text]);
     assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), "--text", path(&ct_text)]), format!("{text}\n"));
+
+    // The same text from stdin and from a file: the bound that rejects 962 bytes
+    // admits 961.
+    let ct_stdin = dir.join("ct-stdin.txt");
+    ok_in(&["encrypt", "--pk", &pk, "--out", path(&ct_stdin), "--text-file", "-"], text.as_bytes());
+    assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), "--text", path(&ct_stdin)]), format!("{text}\n"));
+    let plain = dir.join("plain-961.txt");
+    fs::write(&plain, &text).unwrap();
+    let ct_file = dir.join("ct-file.txt");
+    ok(&["encrypt", "--pk", &pk, "--out", path(&ct_file), "--text-file", path(&plain)]);
+    assert_eq!(ok(&["decrypt", "--sk-file", path(&sk), "--text", path(&ct_file)]), format!("{text}\n"));
+}
+
+/// A stream far past a bound is not read to its end: the binary stops reading and exits,
+/// so the writer gets a broken pipe instead of handing over the whole stream.
+#[cfg(unix)]
+#[test]
+fn oversized_stdin_is_not_read_to_its_end() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_snarkey-cli"))
+        .args(["encrypt", "--pk", FIXTURE_PK, "--text-file", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Far more than the bound plus what a pipe buffers.
+    let written = child.stdin.take().unwrap().write_all(&vec![b'a'; 16 << 20]);
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("--text-file stdin: more than 961 bytes"), "{stderr}");
+    assert_eq!(written.map_err(|e| e.kind()), Err(std::io::ErrorKind::BrokenPipe));
 }
 
 #[test]
@@ -276,6 +368,36 @@ fn inputs_are_validated() {
     usage_error(&["encrypt", "--pk", &pk, "--text", "x", "1"]);
     usage_error(&["encrypt", "--pk", &pk]);
 
+    // Inputs from files and stdin: bounded at their edges, checked, and exactly one
+    // message input.
+    let text_stdin = ["encrypt", "--pk", &pk, "--text-file", "-"];
+    rejects_in(&text_stdin, &[b'a'; 962], "--text-file stdin: more than 961 bytes");
+    let long_text = dir.join("long.txt");
+    fs::write(&long_text, [b'a'; 962]).unwrap();
+    let long_text = path(&long_text);
+    rejects(&["encrypt", "--pk", &pk, "--text-file", long_text], &format!("--text-file {long_text}: more than 961"));
+    rejects_in(&text_stdin, b"\xff", "--text-file stdin: not UTF-8");
+    // Empty input is refused: in a pipe it usually means an earlier command failed.
+    rejects_in(&text_stdin, b"", "--text-file stdin: empty or only whitespace");
+    rejects_in(&text_stdin, b"\n", "--text-file stdin: empty or only whitespace");
+    rejects(&["encrypt", "--pk", &pk, "--text-file", path(&dir.join("missing"))], "--text-file");
+    let elements_stdin = ["encrypt", "--pk", &pk, "--message-file", "-"];
+    rejects_in(&elements_stdin, b" \n", "--message-file stdin: no message elements");
+    rejects_in(&elements_stdin, b"\xff", "--message-file stdin: not UTF-8");
+    rejects_in(&elements_stdin, &vec![b' '; 64 * 1024 + 1], "more than 65536 bytes");
+    let mut at_bound = b"1".to_vec();
+    at_bound.resize(64 * 1024, b' ');
+    ok_in(&elements_stdin, &at_bound);
+    // A malformed element is named by its position, never shown: it is plaintext.
+    for (bad, reason) in [("hunter2", "not a decimal number"), ("0xhunter2", "not a hexadecimal number")] {
+        let input = format!("1 {bad}\n");
+        let stderr = rejects_in(&elements_stdin, input.as_bytes(), &format!("element 2: {reason}"));
+        assert!(!stderr.contains("hunter"), "{stderr}");
+    }
+    usage_error(&["encrypt", "--pk", &pk, "--text-file", "-", "--message-file", "-"]);
+    usage_error(&["encrypt", "--pk", &pk, "--text", "x", "--text-file", "-"]);
+    usage_error(&["encrypt", "--pk", &pk, "--message-file", "-", "1"]);
+
     // Secret key files: keygen refuses to overwrite, keeps them private, and decrypt
     // rejects a malformed one.
     rejects(&["keygen", "--secret-out", path(&sk)], "revoker.key");
@@ -287,4 +409,16 @@ fn inputs_are_validated() {
     let bad_key = dir.join("bad.key");
     fs::write(&bad_key, "not hex\n").unwrap();
     rejects(&["decrypt", "--sk-file", path(&bad_key), path(&fixture("ciphertext-v2.txt"))], "--sk-file");
+    let fixture_ct = fixture("ciphertext-v2.txt");
+    let sk_stdin = ["decrypt", "--sk-file", "-", path(&fixture_ct)];
+    let mut padded_key = fs::read_to_string(fixture("revoker-sk5.key")).unwrap().trim().as_bytes().to_vec();
+    padded_key.resize(1024, b'\n');
+    assert_eq!(ok_in(&sk_stdin, &padded_key), "42\n7\n305441741\n");
+    rejects_in(&sk_stdin, &[b'0'; 1025], "--sk-file stdin: more than 1024 bytes");
+    rejects_in(&sk_stdin, b"\xff", "--sk-file");
+    rejects_in(&sk_stdin, b"", "--sk-file stdin: expected 64 hex digits");
+    // Some other secret piped in by mistake is not quoted, even in part.
+    let output = run_in(&sk_stdin, b"Qwerty\n");
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stderr), "error: --sk-file stdin: expected 64 hex digits\n");
 }

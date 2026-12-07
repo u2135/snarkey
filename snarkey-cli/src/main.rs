@@ -4,9 +4,14 @@
 //! Field elements in files are 32-byte little-endian canonical encodings in hex; points
 //! are 32-byte compressed Pallas encodings in hex.
 
-use std::{fs, path::PathBuf, process::ExitCode};
+use std::{
+    fs,
+    io::{self, Read},
+    path::{Path, PathBuf},
+    process::ExitCode,
+};
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use group::{ff::PrimeField, GroupEncoding};
 use halo2_proofs::pasta::{pallas, Fp};
 use snarkey_core::os_rng;
@@ -19,10 +24,16 @@ use snarkey_core::{
 /// Largest supported message length in field elements (the circuit is sized per
 /// length): 32 elements, or 961 bytes of text.
 const MAX_ELEMENTS: usize = 32;
-/// Longest text `--text` accepts: one length element plus 31 chunks of 31 bytes.
+/// Longest text `--text` and `--text-file` accept: one length element plus 31 chunks of
+/// 31 bytes.
 const MAX_TEXT_BYTES: usize = (MAX_ELEMENTS - 1) * BYTES_PER_ELEMENT;
 /// v2: duplex-sponge ciphertext with a tag (v1 was the counter mode, without one).
 const HEADER: &str = "snarkey-ciphertext-v2";
+/// Most bytes `--message-file` reads: far more than 32 elements need, and small enough
+/// that a wrong path (`/dev/urandom`) fails at once rather than filling memory.
+const MAX_MESSAGE_FILE_BYTES: usize = 64 * 1024;
+/// Most bytes `--sk-file` reads: a secret key file is 64 hex digits and a newline.
+const MAX_SK_FILE_BYTES: usize = 1024;
 
 #[derive(Parser)]
 #[command(name = "snarkey-cli", version, about = "Encryption to a revoker with a halo2 proof")]
@@ -48,13 +59,8 @@ enum Command {
         /// Output file (default: stdout).
         #[arg(long)]
         out: Option<PathBuf>,
-        /// Encrypt this text (UTF-8, encoded as a length element and 31-byte chunks)
-        /// instead of field elements.
-        #[arg(long, conflicts_with = "message", allow_hyphen_values = true)]
-        text: Option<String>,
-        /// Message elements: decimal, or big-endian hex with a 0x prefix.
-        #[arg(required_unless_present = "text")]
-        message: Vec<String>,
+        #[command(flatten)]
+        input: MessageInput,
     },
     /// Verify that a ciphertext file is decryptable by the given revoker.
     Verify {
@@ -65,8 +71,9 @@ enum Command {
     },
     /// Verify, then decrypt a ciphertext file with the revoker's secret key.
     Decrypt {
-        /// File holding the revoker secret key (hex), as written by `keygen`.
-        #[arg(long)]
+        /// File holding the revoker secret key (hex), as written by `keygen`; `-` reads
+        /// it from stdin.
+        #[arg(long, value_name = "FILE")]
         sk_file: PathBuf,
         /// Decode the message as text (for messages encrypted with `--text`). Succeeds
         /// on any message that decodes as UTF-8, which does not show the sender used
@@ -75,6 +82,28 @@ enum Command {
         text: bool,
         file: PathBuf,
     },
+}
+
+/// Where `encrypt` takes its message from: exactly one of these. The file forms keep
+/// the plaintext out of the command line, which other local users can read (`ps`) and
+/// the shell may save to its history.
+#[derive(Args)]
+#[group(required = true, multiple = false)]
+struct MessageInput {
+    /// Encrypt this text (UTF-8, encoded as a length element and 31-byte chunks)
+    /// instead of field elements.
+    #[arg(long, allow_hyphen_values = true)]
+    text: Option<String>,
+    /// Encrypt the contents of FILE as text, as `--text` does; `-` reads stdin. The
+    /// bytes are taken exactly, including any trailing newline, and must be UTF-8.
+    /// Empty or whitespace-only input is refused (use `--text` for such a text).
+    #[arg(long, value_name = "FILE")]
+    text_file: Option<PathBuf>,
+    /// Read the message elements from FILE, separated by whitespace; `-` reads stdin.
+    #[arg(long, value_name = "FILE")]
+    message_file: Option<PathBuf>,
+    /// Message elements: decimal, or big-endian hex with a 0x prefix.
+    message: Vec<String>,
 }
 
 /// A ciphertext with its proof, as stored in a file.
@@ -98,19 +127,22 @@ fn parse_fp(s: &str, what: &str) -> Result<Fp, String> {
 }
 
 /// Parses a message element: decimal, or big-endian hex with a `0x` prefix. Values at or
-/// above the field modulus are rejected, never reduced.
-fn parse_message_element(s: &str) -> Result<Fp, String> {
+/// above the field modulus are rejected, never reduced. The error does not repeat the
+/// input, which may be plaintext read from a file; the caller says which element failed.
+fn parse_message_element(s: &str) -> Result<Fp, &'static str> {
     let mut repr = [0u8; 32]; // little-endian
     if let Some(hex_be) = s.strip_prefix("0x") {
         if hex_be.is_empty() || hex_be.len() > 64 {
-            return Err(format!("{s}: expected 1 to 64 hex digits"));
+            return Err("expected 1 to 64 hex digits");
         }
-        let be = decode32(&format!("{hex_be:0>64}"), "message element")?;
-        repr = be;
+        repr = hex::decode(format!("{hex_be:0>64}"))
+            .ok()
+            .and_then(|be| be.try_into().ok())
+            .ok_or("not a hexadecimal number")?;
         repr.reverse();
     } else {
         if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(format!("{s}: not a decimal number"));
+            return Err("not a decimal number");
         }
         for digit in s.bytes().map(|b| u16::from(b - b'0')) {
             // repr = repr * 10 + digit, failing on overflow past 256 bits.
@@ -121,11 +153,11 @@ fn parse_message_element(s: &str) -> Result<Fp, String> {
                 carry = v >> 8;
             }
             if carry != 0 {
-                return Err(format!("{s}: does not fit in 256 bits"));
+                return Err("does not fit in 256 bits");
             }
         }
     }
-    Option::from(Fp::from_repr(repr)).ok_or(format!("{s}: not below the field modulus"))
+    Option::from(Fp::from_repr(repr)).ok_or("not below the field modulus")
 }
 
 /// The first characters of a line, for error messages.
@@ -280,6 +312,80 @@ fn load_verified(file: &PathBuf, expected_pk: pallas::Affine) -> Result<Bundle, 
     Ok(bundle)
 }
 
+/// An input file as errors name it: `stdin` for `-`.
+fn source_name(path: &Path) -> String {
+    if path.as_os_str() == "-" {
+        "stdin".to_owned()
+    } else {
+        path.display().to_string()
+    }
+}
+
+/// Reads `path`, or stdin if it is `-`, failing on more than `max` bytes. `what` names the
+/// input in errors.
+fn read_input(path: &Path, what: &str, max: usize) -> Result<Vec<u8>, String> {
+    let fail = |e: io::Error| format!("{what} {}: {e}", source_name(path));
+    let reader: Box<dyn Read> = if path.as_os_str() == "-" {
+        Box::new(io::stdin().lock())
+    } else {
+        Box::new(fs::File::open(path).map_err(fail)?)
+    };
+    // One byte past the bound tells an input at the bound from a longer one, without
+    // reading the rest of a longer one.
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes).map_err(fail)?;
+    if bytes.len() > max {
+        return Err(format!("{what} {}: more than {max} bytes", source_name(path)));
+    }
+    Ok(bytes)
+}
+
+impl MessageInput {
+    /// The message as field elements, from whichever input was given.
+    fn elements(&self) -> Result<Vec<Fp>, String> {
+        if let Some(text) = &self.text {
+            if text.len() > MAX_TEXT_BYTES {
+                return Err(format!("the text is {} bytes, at most {MAX_TEXT_BYTES}", text.len()));
+            }
+            return Ok(encode_bytes(text.as_bytes()));
+        }
+        if let Some(file) = &self.text_file {
+            let source = source_name(file);
+            let bytes = read_input(file, "--text-file", MAX_TEXT_BYTES)?;
+            // Empty input, or the lone newline of `echo "$(...)"`, is more often a failed
+            // command earlier in a pipe than a message.
+            if bytes.trim_ascii().is_empty() {
+                return Err(format!(
+                    "--text-file {source}: empty or only whitespace (to encrypt such a text, use --text)"
+                ));
+            }
+            std::str::from_utf8(&bytes).map_err(|_| format!("--text-file {source}: not UTF-8"))?;
+            return Ok(encode_bytes(&bytes));
+        }
+        if let Some(file) = &self.message_file {
+            let source = source_name(file);
+            let bytes = read_input(file, "--message-file", MAX_MESSAGE_FILE_BYTES)?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("--message-file {source}: not UTF-8"))?;
+            if text.trim().is_empty() {
+                return Err(format!("--message-file {source}: no message elements"));
+            }
+            // By position, not by value: a mistyped element is still plaintext.
+            return text
+                .split_whitespace()
+                .enumerate()
+                .map(|(i, m)| {
+                    parse_message_element(m).map_err(|e| format!("--message-file {source}: element {}: {e}", i + 1))
+                })
+                .collect();
+        }
+        // Elements on the command line are public already, so errors show them.
+        self.message
+            .iter()
+            .map(|m| parse_message_element(m).map_err(|e| format!("{m}: {e}")))
+            .collect()
+    }
+}
+
 /// Creates `path` (failing if it exists) readable only by the owner, and writes `contents`.
 fn write_secret(path: &PathBuf, contents: &str) -> Result<(), String> {
     use std::io::Write;
@@ -301,15 +407,9 @@ fn run(cli: Cli) -> Result<(), String> {
             write_secret(&secret_out, &format!("{}\n", hex::encode(sk.to_bytes())))?;
             println!("public-key {}", hex::encode(sk.public_key().to_bytes()));
         }
-        Command::Encrypt { pk, out, text, message } => {
+        Command::Encrypt { pk, out, input } => {
             let revoker_pk = parse_point(&pk, "--pk")?;
-            let message = match text {
-                Some(text) if text.len() > MAX_TEXT_BYTES => {
-                    return Err(format!("the text is {} bytes, at most {MAX_TEXT_BYTES}", text.len()));
-                }
-                Some(text) => encode_bytes(text.as_bytes()),
-                None => message.iter().map(|m| parse_message_element(m)).collect::<Result<Vec<_>, _>>()?,
-            };
+            let message = input.elements()?;
             let bundle = dispatch!(message.len(), encrypt_n, revoker_pk, &message)?;
             match out {
                 Some(path) => fs::write(&path, bundle.to_text()).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -321,9 +421,16 @@ fn run(cli: Cli) -> Result<(), String> {
             println!("valid");
         }
         Command::Decrypt { sk_file, text, file } => {
-            let sk_hex = fs::read_to_string(&sk_file).map_err(|e| format!("{}: {e}", sk_file.display()))?;
-            let sk = RevokerSecretKey::from_bytes(decode32(&sk_hex, "--sk-file")?)
-                .ok_or("--sk-file: not a valid secret key")?;
+            let source = source_name(&sk_file);
+            let sk_hex = read_input(&sk_file, "--sk-file", MAX_SK_FILE_BYTES)?;
+            // A fixed message: the hex decoder's own errors quote a character of the
+            // input, which may be some other secret piped in by mistake.
+            let sk_bytes: [u8; 32] = hex::decode(sk_hex.trim_ascii())
+                .ok()
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or(format!("--sk-file {source}: expected 64 hex digits"))?;
+            let sk = RevokerSecretKey::from_bytes(sk_bytes)
+                .ok_or(format!("--sk-file {source}: not a valid secret key"))?;
             let bundle = load_verified(&file, sk.public_key())?;
             let message = decrypt_as(&sk, &bundle.ciphertext).ok_or("the authentication tag does not match")?;
             if text {
