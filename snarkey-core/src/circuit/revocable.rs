@@ -1,4 +1,5 @@
-//! A standalone circuit: encryption of a witnessed message to a revoker's public key.
+//! The circuit the CLI ships: encryption of a witnessed message to a revoker's public
+//! key.
 //!
 //! Public inputs, in one instance column:
 //!
@@ -26,14 +27,14 @@
 
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
-    pasta::{pallas, vesta, Fp},
-    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, VerifyingKey},
-    poly::commitment::Params,
+    pasta::{pallas, Fp},
+    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Fixed, Instance},
 };
 
 use super::dh::{DhChip, DhConfig};
 use super::gadget::{EncryptChip, EncryptConfig};
-use super::proving::{self, VerifyError};
+use super::proving::{self, ProverKeys, VerifierKeys};
+use rand::{CryptoRng, RngCore};
 use group::prime::PrimeCurveAffine;
 
 use crate::encryption::{coordinates_or_zero, Ciphertext};
@@ -92,7 +93,7 @@ impl<const N: usize> EncryptionCircuit<N> {
     /// `2^10`-row range-check table.
     pub fn k() -> u32 {
         proving::min_k(&Self::default(), |config| vec![config.constants])
-            .expect("the demo circuit lays out without witnesses")
+            .expect("this circuit lays out without witnesses")
     }
 
     /// The circuit for a ciphertext produced by [`crate::encryption::encrypt_to`].
@@ -132,14 +133,37 @@ impl<const N: usize> EncryptionCircuit<N> {
         Some(instance)
     }
 
-    /// Verifies a proof for this circuit shape, checking the instance length.
-    pub fn verify(
-        params: &Params<vesta::Affine>,
-        vk: &VerifyingKey<vesta::Affine>,
+    /// Prover keys for this circuit shape.
+    pub fn prover_keys() -> Result<ProverKeys<Self>, proving::Error> {
+        ProverKeys::generate(Self::k(), &Self::default())
+    }
+
+    /// Verifier keys for this circuit shape; needs no secret.
+    pub fn verifier_keys() -> Result<VerifierKeys<Self>, proving::Error> {
+        VerifierKeys::generate(Self::k(), &Self::default())
+    }
+
+    /// Proves this circuit for the given public inputs, checking their length.
+    pub fn prove(
+        self,
+        keys: &ProverKeys<Self>,
         instance: &[Fp],
-        proof: &[u8],
-    ) -> Result<(), VerifyError> {
-        proving::verify(params, vk, Self::INSTANCE_LEN, instance, proof)
+        rng: impl RngCore + CryptoRng,
+    ) -> Result<Vec<u8>, proving::Error> {
+        proving::prove(keys, Self::INSTANCE_LEN, self, instance, rng)
+    }
+
+    /// Verifies a proof for this circuit shape, checking the instance length.
+    ///
+    /// Keys are typed by circuit, so keys for another message length do not compile:
+    ///
+    /// ```compile_fail
+    /// use snarkey_core::circuit::revocable::EncryptionCircuit;
+    /// let keys = EncryptionCircuit::<1>::verifier_keys().unwrap();
+    /// EncryptionCircuit::<2>::verify(&keys, &[], &[]).unwrap();
+    /// ```
+    pub fn verify(keys: &VerifierKeys<Self>, instance: &[Fp], proof: &[u8]) -> Result<(), proving::Error> {
+        proving::verify(keys, Self::INSTANCE_LEN, instance, proof)
     }
 }
 
@@ -233,7 +257,10 @@ mod tests {
     use crate::encryption::{decrypt_as, encrypt_to, encrypt_to_with, RevokerSecretKey};
     use halo2_proofs::plonk::{Any, Assigned, Assignment, FloorPlanner, Selector};
     use std::collections::HashMap;
-    use halo2_proofs::{arithmetic::Field, dev::MockProver};
+    use halo2_proofs::{
+        arithmetic::Field,
+        dev::{MockProver, VerifyFailure},
+    };
     use rand::rngs::OsRng;
 
     struct Case<const N: usize> {
@@ -343,7 +370,22 @@ mod tests {
         let ct = encrypt_to_with(pk, r, nonce, &shifted);
         let instance = EncryptionCircuit::<3>::instance(pk, &ct).unwrap();
         let circuit = EncryptionCircuit::new(pk, r, message);
-        assert!(!crate::circuit::add_chip::tests::with_wrong_sums(|| mock(&circuit, instance.clone())));
+        let failures = crate::circuit::add_chip::tests::with_wrong_sums(|| {
+            MockProver::run(EncryptionCircuit::<3>::k(), &circuit, vec![instance.clone()])
+                .unwrap()
+                .verify()
+        })
+        .expect_err("a wrong sum must be rejected");
+        // Rejected by the addition gate, once per element, and by nothing else: if the
+        // fault stopped applying, copy-constraint failures would show up instead.
+        assert_eq!(failures.len(), 3, "{failures:?}");
+        for failure in &failures {
+            assert!(
+                matches!(failure, VerifyFailure::ConstraintNotSatisfied { constraint, .. }
+                    if constraint.to_string().contains("Field element addition")),
+                "{failure:?}"
+            );
+        }
         // Sanity: the same instance with the shifted witness is accepted.
         assert!(mock(&EncryptionCircuit::new(pk, r, shifted), instance));
     }
@@ -408,44 +450,55 @@ mod tests {
     fn real_proof_round_trip() {
         const N: usize = 2;
         type Circ = EncryptionCircuit<N>;
-        let (params, pk) = proving::setup(Circ::k(), &Circ::default()).unwrap();
-        let vk = pk.get_vk();
+        let prover_keys = Circ::prover_keys().unwrap();
+        let keys = prover_keys.verifier();
         let c = case::<N>();
-        let proof = proving::prove(&params, &pk, c.circuit, &c.instance, OsRng).unwrap();
-        Circ::verify(&params, vk, &c.instance, &proof).unwrap();
+        let proof = c.circuit.clone().prove(&prover_keys, &c.instance, OsRng).unwrap();
+        Circ::verify(&keys, &c.instance, &proof).unwrap();
         assert_eq!(decrypt_as(&c.sk, &c.ciphertext), Some(c.message.to_vec()));
 
         // An independent verifier regenerates the parameters and verifying key.
-        let params2 = proving::params(Circ::k());
-        let vk2 = proving::keygen_vk(&params2, &Circ::default()).unwrap();
-        Circ::verify(&params2, &vk2, &c.instance, &proof).unwrap();
+        Circ::verify(&Circ::verifier_keys().unwrap(), &c.instance, &proof).unwrap();
+
+        // prove checks the instance length up front, like verify.
+        let mut longer = c.instance.clone();
+        longer.push(Fp::zero());
+        assert!(matches!(
+            c.circuit.prove(&prover_keys, &longer, OsRng),
+            Err(proving::Error::InstanceLength { .. })
+        ));
 
         for row in 0..c.instance.len() {
             let mut tampered = c.instance.clone();
             tampered[row] += Fp::one();
-            assert!(Circ::verify(&params, vk, &tampered, &proof).is_err(), "row {row}");
+            assert!(Circ::verify(&keys, &tampered, &proof).is_err(), "row {row}");
         }
-        let mut longer = c.instance.clone();
-        longer.push(Fp::zero());
         assert!(matches!(
-            Circ::verify(&params, vk, &longer, &proof),
-            Err(VerifyError::InstanceLength { .. })
+            Circ::verify(&keys, &longer, &proof),
+            Err(proving::Error::InstanceLength { .. })
         ));
 
         for i in 0..proof.len() {
             for bit in [0x01u8, 0x80] {
                 let mut tampered = proof.clone();
                 tampered[i] ^= bit;
-                assert!(Circ::verify(&params, vk, &c.instance, &tampered).is_err(), "byte {i}");
+                assert!(Circ::verify(&keys, &c.instance, &tampered).is_err(), "byte {i}");
             }
         }
-        assert!(Circ::verify(&params, vk, &c.instance, &proof[..proof.len() - 1]).is_err());
+        assert!(Circ::verify(&keys, &c.instance, &proof[..proof.len() - 1]).is_err());
         let mut extended = proof.clone();
         extended.push(0);
         assert!(matches!(
-            Circ::verify(&params, vk, &c.instance, &extended),
-            Err(VerifyError::TrailingBytes(1))
+            Circ::verify(&keys, &c.instance, &extended),
+            Err(proving::Error::TrailingBytes(1))
         ));
+    }
+
+    #[test]
+    fn too_small_k_is_a_clear_error() {
+        let err = ProverKeys::generate(EncryptionCircuit::<1>::k() - 1, &EncryptionCircuit::<1>::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("too small"), "{err}");
     }
 
     /// Records the equality classes the layout creates, with each cell's annotation.

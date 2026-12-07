@@ -33,13 +33,10 @@ use halo2_proofs::{
     plonk::{Advice, Column, ConstraintSystem, Error, Fixed},
 };
 
-use super::add_chip::{AddChip, AddConfig, AddInstruction};
+use super::add_chip::{AddChip, AddConfig};
 use crate::encryption::encryption_capacity;
 
-/// Poseidon width used by the gadget.
-pub const WIDTH: usize = 3;
-/// Poseidon rate used by the gadget.
-pub const RATE: usize = 2;
+pub use crate::encryption::{RATE, WIDTH};
 
 /// Configuration of [`EncryptChip`].
 #[derive(Clone, Debug)]

@@ -34,7 +34,7 @@ The revoker computes $x([\mathsf{sk}]R)$, which is the same value, and so the sa
 ## What a proof guarantees
 The public inputs of `EncryptionCircuit<N>` are, in one instance column, $[x(\mathsf{PK}), y(\mathsf{PK}), x(R), y(R), \mathsf{nonce}, c_0, \dots, c_{N-1}, \mathsf{tag}]$. A verifier that checks the proof against the revoker's own $\mathsf{PK}$ knows that the revoker can decrypt $(R, \mathsf{nonce}, c)$, and recovers exactly the message the prover encrypted: one $r$ cell feeds both $[r]G$ and $[r]\mathsf{PK}$, $\mathsf{PK}$ is constrained to be on the curve and not the identity, and the nonce is read from the instance. Changing any public input, or any byte of the proof, makes verification fail, and a ciphertext handled without its proof is still protected by the tag (except for $R \to -R$, above).
 
-On its own the demo circuit leaves the message unconstrained, so it proves "this is decryptable by the revoker", not "this encrypts my witness". The second statement comes from an outer circuit that constrains the message cells and passes them to `EncryptChip`, as in `snarkey-core/tests/composition.rs`.
+On its own this circuit leaves the message unconstrained, so it proves "this is decryptable by the revoker", not "this encrypts my witness". The second statement comes from an outer circuit that constrains the message cells and passes them to `EncryptChip`, as in `snarkey-core/tests/composition.rs`.
 
 Notes:
 - The ECC chip needs `halo2_gadgets` 0.5.0 or later with `CircuitVersion::AnchoredBase`: earlier versions had a soundness bug in variable-base scalar multiplication. Every earlier `halo2_gadgets` release is yanked.
@@ -44,8 +44,8 @@ Notes:
 ## Code
 - `snarkey_core::circuit::gadget::EncryptChip`: the symmetric gadget. It takes the caller's cells for the key, the nonce and the message and returns the ciphertext and tag cells, so an outer circuit can encrypt its own witnesses. `hash2` exposes the Poseidon hash.
 - `snarkey_core::circuit::dh::DhChip`: in-circuit key agreement with the revoker (`R = [r]G`, `k = H(tag, x([r]PK))`), on halo2_gadgets' ECC chip. The fixed-base tables for $G$ are precomputed in `dh/generator_tables.rs`; an ignored test regenerates and compares them.
-- `snarkey_core::circuit::demo::EncryptionCircuit<N>`: both chips together, with the public inputs above and `k()` giving the smallest circuit size for `N` elements (11 up to 84 elements, 12 up to 184, measured with `proving::min_k`).
-- `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup). Verification checks the instance length and rejects trailing proof bytes.
+- `snarkey_core::circuit::revocable::EncryptionCircuit<N>`: both chips together, with the public inputs above, `k()` giving the smallest circuit size for `N` elements (11 up to 84 elements, 12 up to 184, measured with `proving::min_k`), and typed `prover_keys`, `verifier_keys`, `prove` and `verify` that check the instance length.
+- `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup). `ProverKeys` and `VerifierKeys` keep parameters and keys together, so they cannot mismatch. Proving and verification check the instance length; verification rejects trailing proof bytes.
 - `snarkey_core::encryption`: the native reference implementation: `RevokerSecretKey`, `encrypt_to`, `decrypt_as` (checks the tag), the symmetric layer (`encrypt_with_nonce`, `decrypt`) and the permutation.
 
 ## Command line
@@ -57,7 +57,7 @@ $B encrypt --pk <public-key> --out ct.txt 42 7 0x1234abcd
 $B verify  --pk <public-key> ct.txt           # valid
 $B decrypt --sk-file revoker.key ct.txt       # verifies, then prints 42 7 305441741
 ```
-Messages are 1 to 16 field elements, in decimal or as `0x`-prefixed big-endian hex; values at or above the field modulus are rejected, not reduced. `verify` and `decrypt` refuse ciphertexts addressed to another key and ciphertexts with $R = \mathcal{O}$.
+Messages are 1 to 16 field elements, in decimal or as `0x`-prefixed big-endian hex; values at or above the field modulus are rejected, not reduced. `verify` and `decrypt` refuse ciphertexts addressed to another key and ciphertexts with $R = \mathcal{O}$. Each run regenerates the transparent parameters and keys for its message length (under a second at k = 11); they are not cached on disk, since `Params::read` does not check that the generators are the hash-derived ones.
 
 ## Tests and benchmarks
 ```sh

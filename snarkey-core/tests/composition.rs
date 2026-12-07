@@ -6,7 +6,7 @@ use halo2_proofs::{
     circuit::{Layouter, SimpleFloorPlanner, Value},
     dev::MockProver,
     pasta::Fp,
-    plonk::{Advice, Any, Circuit, Column, ConstraintSystem, Error, Instance, Selector},
+    plonk::{Advice, Any, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, Selector},
     poly::Rotation,
 };
 use rand::rngs::OsRng;
@@ -28,7 +28,7 @@ fn fp(hex: &str) -> Fp {
 
 #[test]
 fn known_answer_vectors() {
-    // P128Pow5T3, ConstantLength<2>. Same value as the pre-refactor PoseidonSpec<3, 2>.
+    // P128Pow5T3, ConstantLength<2>.
     assert_eq!(
         hash2(Fp::one(), Fp::one()),
         fp("0x1bb082831132a30cd0278b0577fe687187292e82ba3bf39948977ee61ebfeb22")
@@ -57,6 +57,7 @@ struct OuterConfig {
     witness: Column<Advice>,
     square: Selector,
     instance: Column<Instance>,
+    constants: Column<Fixed>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -103,6 +104,7 @@ impl<const CONSTANTS: bool, const EQUALITY: bool> Circuit<Fp> for Outer<CONSTANT
             witness,
             square,
             instance,
+            constants: rc_b[0],
         }
     }
 
@@ -137,7 +139,8 @@ impl<const CONSTANTS: bool, const EQUALITY: bool> Circuit<Fp> for Outer<CONSTANT
     }
 }
 
-const OUTER_K: u32 = 9;
+/// Checked against `proving::min_k` in `gadget_composes_into_outer_circuit`.
+const OUTER_K: u32 = 8;
 
 fn push_sealed(instance: &mut Vec<Fp>, (ciphertext, tag): (Vec<Fp>, Fp)) {
     instance.extend(ciphertext);
@@ -179,9 +182,13 @@ fn gadget_composes_into_outer_circuit() {
         assert!(prover.verify().is_err(), "instance {i}");
     }
 
-    let (params, pk) = proving::setup(OUTER_K, &Outer::<true, true>::default()).unwrap();
-    let proof = proving::prove(&params, &pk, circuit, &instance, OsRng).unwrap();
-    proving::verify(&params, pk.get_vk(), OUTER_INSTANCE_LEN, &instance, &proof).unwrap();
+    let keys = proving::ProverKeys::generate(OUTER_K, &Outer::<true, true>::default()).unwrap();
+    let proof = proving::prove(&keys, OUTER_INSTANCE_LEN, circuit, &instance, OsRng).unwrap();
+    proving::verify(&keys.verifier(), OUTER_INSTANCE_LEN, &instance, &proof).unwrap();
+    assert_eq!(
+        proving::min_k(&Outer::<true, true>::default(), |config| vec![config.constants]).unwrap(),
+        OUTER_K
+    );
 }
 
 #[test]
@@ -206,8 +213,8 @@ fn missing_constant_column_fails_loudly() {
     let (circuit, instance, _) = outer_case::<false, true>();
     let mock = MockProver::run(OUTER_K, &circuit, vec![instance]);
     assert!(matches!(mock, Err(Error::NotEnoughColumnsForConstants)), "{mock:?}");
-    let keygen = proving::setup(OUTER_K, &Outer::<false, true>::default());
-    assert!(matches!(keygen, Err(Error::NotEnoughColumnsForConstants)));
+    let keygen = proving::ProverKeys::generate(OUTER_K, &Outer::<false, true>::default());
+    assert!(matches!(keygen, Err(proving::Error::Plonk(Error::NotEnoughColumnsForConstants))));
 }
 
 #[test]

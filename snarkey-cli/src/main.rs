@@ -11,7 +11,7 @@ use group::{ff::PrimeField, GroupEncoding};
 use halo2_proofs::pasta::{pallas, Fp};
 use rand::rngs::OsRng;
 use snarkey_core::{
-    circuit::{demo::EncryptionCircuit, proving},
+    circuit::revocable::EncryptionCircuit,
     encryption::{decrypt_as, encrypt_to, Ciphertext, RevokerSecretKey},
 };
 
@@ -197,20 +197,18 @@ fn encrypt_n<const N: usize>(revoker_pk: pallas::Affine, message: &[Fp]) -> Resu
     let (ciphertext, r) = encrypt_to(revoker_pk, &message, OsRng).ok_or("the public key is the identity")?;
     let instance = EncryptionCircuit::<N>::instance(revoker_pk, &ciphertext)
         .ok_or("the revoker key or the ephemeral key R is the identity")?;
-    let (params, pk) = proving::setup(EncryptionCircuit::<N>::k(), &EncryptionCircuit::<N>::default())
-        .map_err(|e| format!("keygen: {e:?}"))?;
-    let proof = proving::prove(&params, &pk, EncryptionCircuit::new(revoker_pk, r, message), &instance, OsRng)
-        .map_err(|e| format!("prove: {e:?}"))?;
+    let keys = EncryptionCircuit::<N>::prover_keys().map_err(|e| format!("keygen: {e}"))?;
+    let proof = EncryptionCircuit::new(revoker_pk, r, message)
+        .prove(&keys, &instance, OsRng)
+        .map_err(|e| format!("prove: {e}"))?;
     Ok(Bundle { revoker_pk, ciphertext, proof })
 }
 
 fn verify_n<const N: usize>(bundle: &Bundle) -> Result<(), String> {
     let instance = EncryptionCircuit::<N>::instance(bundle.revoker_pk, &bundle.ciphertext)
         .ok_or("the revoker key or the ephemeral key R is the identity")?;
-    let k = EncryptionCircuit::<N>::k();
-    let params = proving::params(k);
-    let vk = proving::keygen_vk(&params, &EncryptionCircuit::<N>::default()).map_err(|e| format!("keygen: {e:?}"))?;
-    EncryptionCircuit::<N>::verify(&params, &vk, &instance, &bundle.proof).map_err(|e| e.to_string())
+    let keys = EncryptionCircuit::<N>::verifier_keys().map_err(|e| format!("keygen: {e}"))?;
+    EncryptionCircuit::<N>::verify(&keys, &instance, &bundle.proof).map_err(|e| e.to_string())
 }
 
 /// Calls `$f::<N>($args)` with `N` the runtime length `$n`, for `N` in `1..=MAX_ELEMENTS`.

@@ -35,30 +35,36 @@ use halo2_proofs::{
 };
 use rand::{CryptoRng, RngCore};
 
+/// Poseidon width (`P128Pow5T3`).
+pub const WIDTH: usize = 3;
+/// Poseidon rate.
+pub const RATE: usize = 2;
+
 /// `H(a, b)`: Poseidon `P128Pow5T3`, `ConstantLength<2>`.
 pub fn hash2(a: Fp, b: Fp) -> Fp {
-    Hash::<Fp, P128Pow5T3, ConstantLength<2>, 3, 2>::init().hash([a, b])
+    Hash::<Fp, P128Pow5T3, ConstantLength<2>, WIDTH, RATE>::init().hash([a, b])
 }
 
 /// The `P128Pow5T3` permutation (state `[rate_0, rate_1, capacity]`), as in the circuit.
 /// Checked against the Poseidon reference test vectors.
-pub fn permute(mut state: [Fp; 3]) -> [Fp; 3] {
-    static CONSTANTS: std::sync::OnceLock<(Vec<[Fp; 3]>, [[Fp; 3]; 3])> = std::sync::OnceLock::new();
+pub fn permute(mut state: [Fp; WIDTH]) -> [Fp; WIDTH] {
+    type Constants = (Vec<[Fp; WIDTH]>, [[Fp; WIDTH]; WIDTH]);
+    static CONSTANTS: std::sync::OnceLock<Constants> = std::sync::OnceLock::new();
     let (round_constants, mds) = CONSTANTS.get_or_init(|| {
         let (round_constants, mds, _) = P128Pow5T3::constants();
         (round_constants, mds)
     });
-    let half_full = <P128Pow5T3 as Spec<Fp, 3, 2>>::full_rounds() / 2;
-    let partial = <P128Pow5T3 as Spec<Fp, 3, 2>>::partial_rounds();
+    let half_full = <P128Pow5T3 as Spec<Fp, WIDTH, RATE>>::full_rounds() / 2;
+    let partial = <P128Pow5T3 as Spec<Fp, WIDTH, RATE>>::partial_rounds();
     for (round, rc) in round_constants.iter().enumerate() {
         for (word, c) in state.iter_mut().zip(rc) {
             *word += c;
         }
         let full = round < half_full || round >= half_full + partial;
-        for word in state.iter_mut().take(if full { 3 } else { 1 }) {
-            *word = <P128Pow5T3 as Spec<Fp, 3, 2>>::sbox(*word);
+        for word in state.iter_mut().take(if full { WIDTH } else { 1 }) {
+            *word = <P128Pow5T3 as Spec<Fp, WIDTH, RATE>>::sbox(*word);
         }
-        let mut next = [Fp::zero(); 3];
+        let mut next = [Fp::zero(); WIDTH];
         for (i, row) in mds.iter().enumerate() {
             next[i] = row.iter().zip(&state).map(|(m, x)| *m * x).sum();
         }
@@ -80,7 +86,7 @@ pub fn encryption_capacity(n: usize) -> Fp {
 fn duplex(key: Fp, nonce: Fp, input: &[Fp], direction: impl Fn(Fp, Fp) -> (Fp, Fp)) -> (Vec<Fp>, Fp) {
     let mut state = permute([key, nonce, encryption_capacity(input.len())]);
     let mut output = Vec::with_capacity(input.len());
-    for block in input.chunks(2) {
+    for block in input.chunks(RATE) {
         for (j, x) in block.iter().enumerate() {
             let (out, absorbed) = direction(*x, state[j]);
             output.push(out);

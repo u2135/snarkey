@@ -5,7 +5,7 @@
 //! deterministic in `k`, so a verifier regenerates them and the verifying key from the
 //! circuit shape alone.
 
-use std::fmt;
+use std::{fmt, marker::PhantomData};
 
 use halo2_proofs::{
     circuit::Value,
@@ -20,32 +20,60 @@ use halo2_proofs::{
 };
 use rand::{CryptoRng, RngCore};
 
-/// Why a proof was rejected.
+/// Why proving or verification failed.
 #[derive(Debug)]
-pub enum VerifyError {
+pub enum Error {
     /// The public inputs do not have the length the circuit expects. halo2 zero-pads the
     /// instance column, so without this check `[c]` and `[c, 0]` would both verify.
     InstanceLength { expected: usize, got: usize },
     /// The proof verified but had bytes left over. Without this check one proof would
     /// have unboundedly many valid encodings.
     TrailingBytes(usize),
-    /// The proof is invalid for these public inputs.
-    Proof(plonk::Error),
+    /// The proof does not verify for these public inputs (halo2's reason attached).
+    InvalidProof(plonk::Error),
+    /// An error from halo2 during key generation or proving: a circuit that does not
+    /// fit, a witness that cannot be synthesized.
+    Plonk(plonk::Error),
 }
 
-impl fmt::Display for VerifyError {
+impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InstanceLength { expected, got } => {
                 write!(f, "expected {expected} public inputs, got {got}")
             }
             Self::TrailingBytes(n) => write!(f, "{n} trailing bytes after the proof"),
-            Self::Proof(e) => write!(f, "invalid proof: {e:?}"),
+            Self::InvalidProof(e) => write!(f, "invalid proof: {e}"),
+            Self::Plonk(e) => write!(f, "{e}"),
         }
     }
 }
 
-impl std::error::Error for VerifyError {}
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidProof(e) | Self::Plonk(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<plonk::Error> for Error {
+    fn from(e: plonk::Error) -> Self {
+        Self::Plonk(e)
+    }
+}
+
+fn check_instance_len(expected: usize, instance: &[Fp]) -> Result<(), Error> {
+    if instance.len() == expected {
+        Ok(())
+    } else {
+        Err(Error::InstanceLength {
+            expected,
+            got: instance.len(),
+        })
+    }
+}
 
 /// Records the highest row the floor planner touches; assigns nothing.
 struct RowCounter {
@@ -145,7 +173,7 @@ impl Assignment<Fp> for RowCounter {
 pub fn min_k<C: Circuit<Fp>>(
     circuit: &C,
     constants: impl FnOnce(&C::Config) -> Vec<Column<Fixed>>,
-) -> Result<u32, plonk::Error> {
+) -> Result<u32, Error> {
     let mut cs = ConstraintSystem::default();
     let config = C::configure(&mut cs);
     let constants = constants(&config);
@@ -156,78 +184,138 @@ pub fn min_k<C: Circuit<Fp>>(
     Ok(needed.next_power_of_two().trailing_zeros())
 }
 
-/// Transparent commitment parameters for circuits of `2^k` rows.
-pub fn params(k: u32) -> Params<vesta::Affine> {
-    Params::new(k)
+/// Parameters and proving key for the circuit type `C`, generated together so they always
+/// match (a mismatch would make halo2 panic). Typed by circuit, so keys for one circuit
+/// (for example one message length) cannot be used with another.
+pub struct ProverKeys<C> {
+    params: Params<vesta::Affine>,
+    pk: ProvingKey<vesta::Affine>,
+    _circuit: PhantomData<fn() -> C>,
 }
 
-/// Verifying key for a circuit shape. `circuit` may carry no witnesses.
-pub fn keygen_vk<C: Circuit<Fp>>(
-    params: &Params<vesta::Affine>,
-    circuit: &C,
-) -> Result<VerifyingKey<vesta::Affine>, plonk::Error> {
-    plonk::keygen_vk(params, circuit)
-}
-
-/// Proving key for a circuit shape. `circuit` may carry no witnesses.
-pub fn keygen_pk<C: Circuit<Fp>>(
-    params: &Params<vesta::Affine>,
+/// Parameters and verifying key for the circuit type `C`. Needs no secret: the
+/// parameters are transparent and deterministic in `k`, so any verifier regenerates them.
+pub struct VerifierKeys<C> {
+    params: Params<vesta::Affine>,
     vk: VerifyingKey<vesta::Affine>,
-    circuit: &C,
-) -> Result<ProvingKey<vesta::Affine>, plonk::Error> {
-    plonk::keygen_pk(params, vk, circuit)
+    _circuit: PhantomData<fn() -> C>,
 }
 
-/// Parameters and proving key in one call (the verifying key is `pk.get_vk()`).
-pub fn setup<C: Circuit<Fp>>(
-    k: u32,
-    circuit: &C,
-) -> Result<(Params<vesta::Affine>, ProvingKey<vesta::Affine>), plonk::Error> {
-    let params = params(k);
-    let vk = keygen_vk(&params, circuit)?;
-    let pk = keygen_pk(&params, vk, circuit)?;
-    Ok((params, pk))
+impl<C> Clone for ProverKeys<C> {
+    fn clone(&self) -> Self {
+        Self {
+            params: self.params.clone(),
+            pk: self.pk.clone(),
+            _circuit: PhantomData,
+        }
+    }
 }
 
-/// Proves `circuit` against the public inputs in its single instance column.
+impl<C> Clone for VerifierKeys<C> {
+    fn clone(&self) -> Self {
+        Self {
+            params: self.params.clone(),
+            vk: self.vk.clone(),
+            _circuit: PhantomData,
+        }
+    }
+}
+
+impl<C> fmt::Debug for ProverKeys<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProverKeys").field("k", &self.params.k()).finish_non_exhaustive()
+    }
+}
+
+impl<C> fmt::Debug for VerifierKeys<C> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifierKeys").field("k", &self.params.k()).finish_non_exhaustive()
+    }
+}
+
+impl<C: Circuit<Fp>> ProverKeys<C> {
+    /// Generates parameters and keys for `C` at `2^k` rows. `circuit` may carry no
+    /// witnesses. Fails with `NotEnoughRowsAvailable` if `k` is too small (see
+    /// [`min_k`]).
+    pub fn generate(k: u32, circuit: &C) -> Result<Self, Error> {
+        let params = Params::new(k);
+        let vk = plonk::keygen_vk(&params, circuit)?;
+        let pk = plonk::keygen_pk(&params, vk, circuit)?;
+        Ok(Self {
+            params,
+            pk,
+            _circuit: PhantomData,
+        })
+    }
+
+    /// `k`: the circuit has `2^k` rows.
+    pub fn k(&self) -> u32 {
+        self.params.k()
+    }
+
+    /// The matching verifier keys.
+    pub fn verifier(&self) -> VerifierKeys<C> {
+        VerifierKeys {
+            params: self.params.clone(),
+            vk: self.pk.get_vk().clone(),
+            _circuit: PhantomData,
+        }
+    }
+}
+
+impl<C: Circuit<Fp>> VerifierKeys<C> {
+    /// Generates parameters and the verifying key for `C` at `2^k` rows.
+    pub fn generate(k: u32, circuit: &C) -> Result<Self, Error> {
+        let params = Params::new(k);
+        let vk = plonk::keygen_vk(&params, circuit)?;
+        Ok(Self {
+            params,
+            vk,
+            _circuit: PhantomData,
+        })
+    }
+
+    /// `k`: the circuit has `2^k` rows.
+    pub fn k(&self) -> u32 {
+        self.params.k()
+    }
+}
+
+/// Proves `circuit` against the public inputs in its single instance column, which must
+/// have exactly `expected_instance_len` elements.
 ///
 /// This does not check that the witness satisfies the circuit for these public inputs:
 /// if it does not, it returns `Ok` with a proof that fails verification. Run
 /// `MockProver` first when debugging.
 pub fn prove<C: Circuit<Fp>>(
-    params: &Params<vesta::Affine>,
-    pk: &ProvingKey<vesta::Affine>,
+    keys: &ProverKeys<C>,
+    expected_instance_len: usize,
     circuit: C,
     instance: &[Fp],
     rng: impl RngCore + CryptoRng,
-) -> Result<Vec<u8>, plonk::Error> {
+) -> Result<Vec<u8>, Error> {
+    check_instance_len(expected_instance_len, instance)?;
     let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);
-    create_proof(params, pk, &[circuit], &[&[instance]], rng, &mut transcript)?;
+    create_proof(&keys.params, &keys.pk, &[circuit], &[&[instance]], rng, &mut transcript)?;
     Ok(transcript.finalize())
 }
 
 /// Verifies `proof` against the public inputs, which must have exactly
 /// `expected_instance_len` elements, and rejects trailing bytes.
-pub fn verify(
-    params: &Params<vesta::Affine>,
-    vk: &VerifyingKey<vesta::Affine>,
+pub fn verify<C: Circuit<Fp>>(
+    keys: &VerifierKeys<C>,
     expected_instance_len: usize,
     instance: &[Fp],
     proof: &[u8],
-) -> Result<(), VerifyError> {
-    if instance.len() != expected_instance_len {
-        return Err(VerifyError::InstanceLength {
-            expected: expected_instance_len,
-            got: instance.len(),
-        });
-    }
+) -> Result<(), Error> {
+    check_instance_len(expected_instance_len, instance)?;
     let mut rest = proof;
-    let strategy = SingleVerifier::new(params);
+    let strategy = SingleVerifier::new(&keys.params);
     let mut transcript = Blake2bRead::<_, _, Challenge255<_>>::init(&mut rest);
-    verify_proof(params, vk, strategy, &[&[instance]], &mut transcript)
-        .map_err(VerifyError::Proof)?;
+    verify_proof(&keys.params, &keys.vk, strategy, &[&[instance]], &mut transcript)
+        .map_err(Error::InvalidProof)?;
     if !rest.is_empty() {
-        return Err(VerifyError::TrailingBytes(rest.len()));
+        return Err(Error::TrailingBytes(rest.len()));
     }
     Ok(())
 }
