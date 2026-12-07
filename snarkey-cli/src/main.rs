@@ -17,7 +17,8 @@ use snarkey_core::{
 
 /// Largest supported message length (the circuit is sized per length).
 const MAX_ELEMENTS: usize = 16;
-const HEADER: &str = "snarkey-ciphertext-v1";
+/// v2: duplex-sponge ciphertext with a tag (v1 was the counter mode, without one).
+const HEADER: &str = "snarkey-ciphertext-v2";
 
 #[derive(Parser)]
 #[command(name = "snarkey-cli", version, about = "Encryption to a revoker with a halo2 proof")]
@@ -142,6 +143,7 @@ impl Bundle {
         for c in &self.ciphertext.body {
             out += &format!("c {}\n", hex::encode(c.to_repr()));
         }
+        out += &format!("tag {}\n", hex::encode(self.ciphertext.tag.to_repr()));
         out += &format!("proof {}\n", hex::encode(&self.proof));
         out
     }
@@ -161,7 +163,12 @@ impl Bundle {
         let ephemeral = parse_point(&field("ephemeral")?, "ephemeral")?;
         let nonce = parse_fp(&field("nonce")?, "nonce")?;
         let rest: Vec<&str> = lines.collect();
-        let (proof_line, body_lines) = rest.split_last().ok_or("missing proof")?;
+        let (proof_line, rest) = rest.split_last().ok_or("missing proof")?;
+        let (tag_line, body_lines) = rest.split_last().ok_or("missing tag")?;
+        let tag = parse_fp(
+            tag_line.strip_prefix("tag ").ok_or(format!("expected tag, got {:?}", excerpt(tag_line)))?,
+            "tag",
+        )?;
         let body = body_lines
             .iter()
             .map(|l| {
@@ -174,7 +181,12 @@ impl Bundle {
             .map_err(|e| format!("proof: {e}"))?;
         Ok(Self {
             revoker_pk,
-            ciphertext: Ciphertext { ephemeral, nonce, body },
+            ciphertext: Ciphertext {
+                ephemeral,
+                nonce,
+                body,
+                tag,
+            },
             proof,
         })
     }
@@ -265,7 +277,8 @@ fn run(cli: Cli) -> Result<(), String> {
             let sk = RevokerSecretKey::from_bytes(decode32(&text, "--sk-file")?)
                 .ok_or("--sk-file: not a valid secret key")?;
             let bundle = load_verified(&file, sk.public_key())?;
-            for m in decrypt_as(&sk, &bundle.ciphertext) {
+            let message = decrypt_as(&sk, &bundle.ciphertext).ok_or("the authentication tag does not match")?;
+            for m in message {
                 println!("{}", show_element(&m));
             }
         }

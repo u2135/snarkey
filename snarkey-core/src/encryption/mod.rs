@@ -1,12 +1,21 @@
 //! Native (off-circuit) reference implementation of the scheme the circuit constrains.
 //!
-//! Symmetric layer (the gadget):
+//! Symmetric layer (the gadget): a Poseidon duplex sponge with an authentication tag,
+//! modelled on the Poseidon paper's encryption mode and Dusk's PoseidonCipher but not
+//! interoperable with them (one key element, capacity `2^128 + n` instead of a fixed
+//! constant with padding, tag from `state[0]`). `P` is the
+//! `P128Pow5T3` permutation; the state is `[rate_0, rate_1, capacity]`.
 //!
 //! ```text
-//! seed  = H(key, nonce)
-//! pad_i = H(seed, i)          for i = 0..n
-//! c_i   = m_i + pad_i
+//! state = P([key, nonce, 2^128 + n])
+//! for each block of up to two elements, j = 0, 1:
+//!     c = m + state[j];  state[j] = c
+//!   state = P(state)
+//! tag = state[0]
 //! ```
+//!
+//! The capacity element `2^128 + n` separates this domain from the `ConstantLength`
+//! hashes (whose capacity element is `L * 2^64 < 2^128`) and binds the length.
 //!
 //! Key agreement with the revoker (Pallas, `G` = generator, revoker key `PK = [sk] G`):
 //!
@@ -19,7 +28,7 @@
 //! `H` is Poseidon `P128Pow5T3` with `ConstantLength<2>`, identical to the circuit.
 
 use group::{ff::PrimeField, prime::PrimeCurveAffine, Curve, Group};
-use halo2_gadgets::poseidon::primitives::{ConstantLength, Hash, P128Pow5T3};
+use halo2_gadgets::poseidon::primitives::{ConstantLength, Hash, P128Pow5T3, Spec};
 use halo2_proofs::{
     arithmetic::{Coordinates, CurveAffine, Field},
     pasta::{pallas, Fp},
@@ -31,10 +40,55 @@ pub fn hash2(a: Fp, b: Fp) -> Fp {
     Hash::<Fp, P128Pow5T3, ConstantLength<2>, 3, 2>::init().hash([a, b])
 }
 
-/// The pads `H(H(key, nonce), i)` for `i = 0..n`.
-pub fn keystream(key: Fp, nonce: Fp, n: usize) -> Vec<Fp> {
-    let seed = hash2(key, nonce);
-    (0..n).map(|i| hash2(seed, Fp::from(i as u64))).collect()
+/// The `P128Pow5T3` permutation (state `[rate_0, rate_1, capacity]`), as in the circuit.
+/// Checked against the Poseidon reference test vectors.
+pub fn permute(mut state: [Fp; 3]) -> [Fp; 3] {
+    static CONSTANTS: std::sync::OnceLock<(Vec<[Fp; 3]>, [[Fp; 3]; 3])> = std::sync::OnceLock::new();
+    let (round_constants, mds) = CONSTANTS.get_or_init(|| {
+        let (round_constants, mds, _) = P128Pow5T3::constants();
+        (round_constants, mds)
+    });
+    let half_full = <P128Pow5T3 as Spec<Fp, 3, 2>>::full_rounds() / 2;
+    let partial = <P128Pow5T3 as Spec<Fp, 3, 2>>::partial_rounds();
+    for (round, rc) in round_constants.iter().enumerate() {
+        for (word, c) in state.iter_mut().zip(rc) {
+            *word += c;
+        }
+        let full = round < half_full || round >= half_full + partial;
+        for word in state.iter_mut().take(if full { 3 } else { 1 }) {
+            *word = <P128Pow5T3 as Spec<Fp, 3, 2>>::sbox(*word);
+        }
+        let mut next = [Fp::zero(); 3];
+        for (i, row) in mds.iter().enumerate() {
+            next[i] = row.iter().zip(&state).map(|(m, x)| *m * x).sum();
+        }
+        state = next;
+    }
+    state
+}
+
+/// The capacity element of the encryption sponge for an `n`-element message:
+/// `2^128 + n`.
+pub fn encryption_capacity(n: usize) -> Fp {
+    let two_64 = Fp::from_u128(1u128 << 64);
+    two_64 * two_64 + Fp::from(n as u64)
+}
+
+/// Runs the duplex sponge. `direction` maps `(input, keystream)` to `(output, absorbed)`:
+/// for encryption the input is `m`, the output and the absorbed value are `c = m + s`;
+/// for decryption the input is `c`, the output is `m = c - s` and `c` is absorbed.
+fn duplex(key: Fp, nonce: Fp, input: &[Fp], direction: impl Fn(Fp, Fp) -> (Fp, Fp)) -> (Vec<Fp>, Fp) {
+    let mut state = permute([key, nonce, encryption_capacity(input.len())]);
+    let mut output = Vec::with_capacity(input.len());
+    for block in input.chunks(2) {
+        for (j, x) in block.iter().enumerate() {
+            let (out, absorbed) = direction(*x, state[j]);
+            output.push(out);
+            state[j] = absorbed;
+        }
+        state = permute(state);
+    }
+    (output, state[0])
 }
 
 /// Samples a nonce uniformly from the field.
@@ -45,22 +99,31 @@ pub fn random_nonce(rng: impl RngCore + CryptoRng) -> Fp {
     Fp::random(rng)
 }
 
-/// Encrypts `message` under `key` with a fresh uniform nonce; returns `(nonce, ciphertext)`.
-pub fn encrypt(key: Fp, message: &[Fp], rng: impl RngCore + CryptoRng) -> (Fp, Vec<Fp>) {
+/// Encrypts `message` under `key` with a fresh uniform nonce; returns
+/// `(nonce, ciphertext, tag)`.
+pub fn encrypt(key: Fp, message: &[Fp], rng: impl RngCore + CryptoRng) -> (Fp, Vec<Fp>, Fp) {
     let nonce = random_nonce(rng);
-    (nonce, encrypt_with_nonce(key, nonce, message))
+    let (ciphertext, tag) = encrypt_with_nonce(key, nonce, message);
+    (nonce, ciphertext, tag)
 }
 
-/// Encrypts `message` under `key` with the given `nonce`.
+/// Encrypts `message` under `key` with the given `nonce`; returns `(ciphertext, tag)`.
 ///
-/// The nonce must never repeat under the same key: two messages encrypted with the same
-/// `(key, nonce)` leak `m - m'`.
-pub fn encrypt_with_nonce(key: Fp, nonce: Fp, message: &[Fp]) -> Vec<Fp> {
-    keystream(key, nonce, message.len())
-        .into_iter()
-        .zip(message)
-        .map(|(pad, m)| *m + pad)
-        .collect()
+/// The nonce must never repeat under the same key. Two messages of the same length
+/// encrypted with the same `(key, nonce)` reveal whether their leading blocks are equal
+/// and the differences within the first block where they differ (later blocks stay
+/// hidden); equal tags reveal equal messages. Different lengths start from different
+/// states and reveal nothing.
+pub fn encrypt_with_nonce(key: Fp, nonce: Fp, message: &[Fp]) -> (Vec<Fp>, Fp) {
+    duplex(key, nonce, message, |m, s| (m + s, m + s))
+}
+
+/// Decrypts and checks the tag; `None` if the tag does not match (wrong key, nonce,
+/// length, or a modified ciphertext or tag).
+pub fn decrypt(key: Fp, nonce: Fp, ciphertext: &[Fp], tag: Fp) -> Option<Vec<Fp>> {
+    let (message, expected) = duplex(key, nonce, ciphertext, |c, s| (c - s, c));
+    // Comparison of public values; the tag is not secret once published.
+    (expected == tag).then_some(message)
 }
 
 /// Domain tag for the key derivation `key = H(KDF_TAG, x(S))`.
@@ -130,8 +193,10 @@ pub struct Ciphertext {
     pub ephemeral: pallas::Affine,
     /// Uniform nonce.
     pub nonce: Fp,
-    /// `c_i = m_i + H(H(key, nonce), i)`.
+    /// The duplex-sponge ciphertext.
     pub body: Vec<Fp>,
+    /// Authentication tag.
+    pub tag: Fp,
 }
 
 /// Reads a base field element as a scalar. Always succeeds, since `p < q` on Pallas.
@@ -166,28 +231,28 @@ pub fn encrypt_to_with(pk: pallas::Affine, r: Fp, nonce: Fp, message: &[Fp]) -> 
     let r_scalar = base_as_scalar(r);
     let ephemeral = (pallas::Point::generator() * r_scalar).to_affine();
     let key = derive_key((pallas::Point::from(pk) * r_scalar).to_affine());
+    let (body, tag) = encrypt_with_nonce(key, nonce, message);
     Ciphertext {
         ephemeral,
         nonce,
-        body: encrypt_with_nonce(key, nonce, message),
+        body,
+        tag,
     }
 }
 
-/// Decrypts a ciphertext with the revoker's secret key.
+/// Decrypts a ciphertext with the revoker's secret key; `None` if the tag does not
+/// match.
 ///
-/// This does not check a proof. Verify the proof for `(pk, ciphertext)` first.
-pub fn decrypt_as(sk: &RevokerSecretKey, ciphertext: &Ciphertext) -> Vec<Fp> {
+/// The key depends only on `x(R)`, so `(-R, nonce, c, tag)` decrypts to the same message
+/// (the usual ECIES malleability, harmless here); a proof binds `y(R)` as well. The tag
+/// authenticates the ciphertext, not the sender: anyone can encrypt to `PK`.
+///
+/// The tag makes a modified ciphertext fail here even without a proof. It does not show
+/// what was encrypted relates to anything; for that, verify the proof for
+/// `(pk, ciphertext)`.
+pub fn decrypt_as(sk: &RevokerSecretKey, ciphertext: &Ciphertext) -> Option<Vec<Fp>> {
     let key = derive_key((pallas::Point::from(ciphertext.ephemeral) * sk.0).to_affine());
-    decrypt(key, ciphertext.nonce, &ciphertext.body)
-}
-
-/// Decrypts `ciphertext` under `key` and `nonce`.
-pub fn decrypt(key: Fp, nonce: Fp, ciphertext: &[Fp]) -> Vec<Fp> {
-    keystream(key, nonce, ciphertext.len())
-        .into_iter()
-        .zip(ciphertext)
-        .map(|(pad, c)| *c - pad)
-        .collect()
+    decrypt(key, ciphertext.nonce, &ciphertext.body, ciphertext.tag)
 }
 
 #[cfg(test)]
@@ -196,15 +261,30 @@ mod tests {
     use rand::rngs::OsRng;
 
     #[test]
+    fn permute_matches_the_hash() {
+        // H(a, b) = P([a, b, 2 * 2^64])[0] for ConstantLength<2> at rate 2.
+        let (a, b) = (Fp::random(OsRng), Fp::random(OsRng));
+        let cap = Fp::from_u128(2u128 << 64);
+        assert_eq!(permute([a, b, cap])[0], hash2(a, b));
+    }
+
+    #[test]
+    fn capacity_is_two_to_the_128_plus_n() {
+        let two_64 = Fp::from_u128(1u128 << 64);
+        assert_eq!(encryption_capacity(0), two_64 * two_64);
+        assert_eq!(encryption_capacity(5), two_64 * two_64 + Fp::from(5));
+    }
+
+    #[test]
     fn encryptions_of_the_same_message_differ() {
         let key = Fp::random(OsRng);
         let message = [Fp::from(7), Fp::from(8)];
-        let (n1, c1) = encrypt(key, &message, OsRng);
-        let (n2, c2) = encrypt(key, &message, OsRng);
+        let (n1, c1, t1) = encrypt(key, &message, OsRng);
+        let (n2, c2, t2) = encrypt(key, &message, OsRng);
         assert_ne!(n1, n2);
         assert_ne!(c1, c2);
-        assert_eq!(decrypt(key, n1, &c1), message);
-        assert_eq!(decrypt(key, n2, &c2), message);
+        assert_eq!(decrypt(key, n1, &c1, t1).unwrap(), message);
+        assert_eq!(decrypt(key, n2, &c2, t2).unwrap(), message);
     }
 
     #[test]
@@ -212,9 +292,9 @@ mod tests {
         let sk = RevokerSecretKey::random(OsRng);
         let message: Vec<Fp> = (0..3).map(|_| Fp::random(OsRng)).collect();
         let (ct, _r) = encrypt_to(sk.public_key(), &message, OsRng).unwrap();
-        assert_eq!(decrypt_as(&sk, &ct), message);
+        assert_eq!(decrypt_as(&sk, &ct), Some(message));
         let other = RevokerSecretKey::random(OsRng);
-        assert_ne!(decrypt_as(&other, &ct), message);
+        assert_eq!(decrypt_as(&other, &ct), None);
         assert_eq!(RevokerSecretKey::from_bytes(sk.to_bytes()), Some(sk));
     }
 
@@ -230,33 +310,50 @@ mod tests {
     }
 
     #[test]
-    fn round_trip() {
+    fn round_trip_for_every_length() {
+        let key = Fp::random(OsRng);
+        let nonce = Fp::random(OsRng);
+        for n in 0..7 {
+            let message: Vec<Fp> = (0..n).map(|_| Fp::random(OsRng)).collect();
+            let (ct, tag) = encrypt_with_nonce(key, nonce, &message);
+            assert_eq!(ct.len(), n);
+            assert_eq!(decrypt(key, nonce, &ct, tag), Some(message), "n = {n}");
+        }
+    }
+
+    #[test]
+    fn any_modification_is_detected() {
         let key = Fp::random(OsRng);
         let nonce = Fp::random(OsRng);
         let message: Vec<Fp> = (0..5).map(|_| Fp::random(OsRng)).collect();
-        let ct = encrypt_with_nonce(key, nonce, &message);
-        assert_ne!(ct, message);
-        assert_eq!(decrypt(key, nonce, &ct), message);
+        let (ct, tag) = encrypt_with_nonce(key, nonce, &message);
+        for i in 0..ct.len() {
+            let mut modified = ct.clone();
+            modified[i] += Fp::one();
+            assert_eq!(decrypt(key, nonce, &modified, tag), None, "element {i}");
+        }
+        assert_eq!(decrypt(key, nonce, &ct, tag + Fp::one()), None);
+        assert_eq!(decrypt(key + Fp::one(), nonce, &ct, tag), None);
+        assert_eq!(decrypt(key, nonce + Fp::one(), &ct, tag), None);
+        // Truncation and extension change the capacity element, so the tag fails.
+        assert_eq!(decrypt(key, nonce, &ct[..4], tag), None);
+        let mut longer = ct.clone();
+        longer.push(Fp::zero());
+        assert_eq!(decrypt(key, nonce, &longer, tag), None);
     }
 
     #[test]
-    fn single_element_is_the_vector_scheme() {
+    fn prefixes_do_not_share_tags_or_blocks_across_lengths() {
+        // The length is in the capacity element, so a 1-element and a 2-element
+        // encryption under one (key, nonce) start from different states.
         let key = Fp::random(OsRng);
         let nonce = Fp::random(OsRng);
         let m = [Fp::random(OsRng), Fp::random(OsRng)];
-        assert_eq!(
-            encrypt_with_nonce(key, nonce, &m[..1])[0],
-            encrypt_with_nonce(key, nonce, &m)[0]
-        );
-    }
-
-    #[test]
-    fn wrong_key_or_nonce_does_not_decrypt() {
-        let key = Fp::random(OsRng);
-        let nonce = Fp::random(OsRng);
-        let message = [Fp::from(42)];
-        let ct = encrypt_with_nonce(key, nonce, &message);
-        assert_ne!(decrypt(key + Fp::one(), nonce, &ct), message);
-        assert_ne!(decrypt(key, nonce + Fp::one(), &ct), message);
+        let (c1, t1) = encrypt_with_nonce(key, nonce, &m[..1]);
+        let (c2, t2) = encrypt_with_nonce(key, nonce, &m);
+        assert_ne!(c1[0], c2[0]);
+        assert_ne!(t1, t2);
+        // A 2-element ciphertext cut to one element does not verify as a 1-element one.
+        assert_eq!(decrypt(key, nonce, &c2[..1], t1), None);
     }
 }

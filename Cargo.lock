@@ -789,6 +789,7 @@ dependencies = [
  "criterion",
  "group",
  "halo2_gadgets",
+ "halo2_poseidon",
  "halo2_proofs",
  "rand",
 ]

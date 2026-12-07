@@ -11,8 +11,8 @@ fn native(c: &mut Criterion) {
         let message: Vec<Fp> = (0..n).map(|_| Fp::random(OsRng)).collect();
         c.bench_function(&format!("native encrypt+decrypt, n = {n}"), |b| {
             b.iter(|| {
-                let ct = encrypt_with_nonce(key, nonce, &message);
-                assert_eq!(decrypt(key, nonce, &ct), message);
+                let (ct, tag) = encrypt_with_nonce(key, nonce, &message);
+                assert_eq!(decrypt(key, nonce, &ct, tag).unwrap(), message);
             })
         });
     }

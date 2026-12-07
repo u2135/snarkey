@@ -8,17 +8,19 @@ CPA-secure zk-friendly encryption, developed during ZK Hack Kraków 2024.
 We base the algorithm on the assumption that the zk-friendly hash function Poseidon is pseudorandom. 
 However, the use of the hash function is black-box and any other zk-friendly pseudorandom function could be used in its place.
 
-To compute $\mathsf{Enc}(k, m)$ for $k \in \mathbb{F}$ and $m = (m_0, \dots, m_{n-1}) \in \mathbb{F}^n$:
+To compute $\mathsf{Enc}(k, m)$ for $k \in \mathbb{F}$ and $m = (m_0, \dots, m_{n-1}) \in \mathbb{F}^n$, with $P$ the Poseidon permutation on a state $(s_0, s_1, s_2)$ of rate 2 and capacity 1 (a duplex sponge modelled on the Poseidon paper's encryption mode and Dusk's PoseidonCipher, but not interoperable with them: one key element, the length in the capacity instead of padding, the tag from $s_0$):
 1. Sample $\mathsf{nonce} \in \mathbb{F}$ uniformly at random
-2. Compute $\mathsf{seed} := H(k, \mathsf{nonce})$
-3. For $i := 0, \dots, n-1$, compute $\mathsf{pad}_i := H(\mathsf{seed}, i)$
-4. Output $\left(\mathsf{nonce}, m_0 + \mathsf{pad}_0, \dots, m_{n-1} + \mathsf{pad}_{n-1}\right)$
+2. Set $s := P(k, \mathsf{nonce}, 2^{128} + n)$
+3. For each block of up to two elements $m_{2b}, m_{2b+1}$: set $c_{2b+j} := m_{2b+j} + s_j$ and $s_j := c_{2b+j}$ for each element present, then $s := P(s)$
+4. Output $\left(\mathsf{nonce}, c_0, \dots, c_{n-1}, \mathsf{tag} := s_0\right)$
 
-CPA security assumes the nonce is never reused under a key. Sampling it uniformly from the field makes a collision negligible. The circuit cannot stop a prover from reusing a nonce, but a repeated nonce is visible to anyone, and reuse under one key only harms the prover's own confidentiality.
+Decryption recomputes the same sponge from the ciphertext ($m_i = c_i - s_j$, then $s_j := c_i$) and rejects unless the tag matches, so a modified, truncated or extended ciphertext is detected without a proof. The tag authenticates the ciphertext, not the sender: anyone can encrypt to a public key. One modification passes the tag by design: replacing $R$ by $-R$ gives the same shared $x$-coordinate and so the same key and message (the usual ECIES malleability); a proof binds $y(R)$ and rejects it.
 
-The same scheme is used for every $n$, including $n = 1$. $H$ is Poseidon with the `P128Pow5T3` parameters (width 3, rate 2) and `ConstantLength<2>`, as in `halo2_gadgets`.
+Confidentiality assumes the nonce is never reused under a key; if it is, two same-length messages reveal whether their leading blocks are equal and the differences within the first block where they differ. Sampling it uniformly from the field makes a collision negligible. The circuit cannot stop a prover from reusing a nonce, but a repeated nonce is visible to anyone, and reuse under one key only harms the prover's own confidentiality.
 
-This algorithm is very similar to the one published by [AlephZero](https://docs.alephzero.org/aleph-zero/protocol-details/shielder/snark-friendly-symmetric-encryption), however, we arrived at it independently.
+The capacity element $2^{128} + n$ separates this domain from the `ConstantLength` hashes, whose capacity element is $L \cdot 2^{64} < 2^{128}$, and binds the length. The scheme costs $\lceil n/2 \rceil + 1$ permutations. $P$ is `P128Pow5T3` (width 3, rate 2), checked against the Zcash reference test vectors; $H$ below is the `ConstantLength<2>` hash over the same permutation.
+
+The first version of this project used a counter mode ($\mathsf{pad}_i = H(H(k, \mathsf{nonce}), i)$), very similar to the one published by [AlephZero](https://docs.alephzero.org/aleph-zero/protocol-details/shielder/snark-friendly-symmetric-encryption), which we arrived at independently. The duplex sponge replaces it: half the permutations, and a tag.
 
 ## Key agreement with the revoker
 The symmetric key is not chosen by the prover. It is derived in the circuit from the revoker's public key $\mathsf{PK} = [\mathsf{sk}]G$ on Pallas, with $G$ the Pallas generator:
@@ -30,21 +32,21 @@ The symmetric key is not chosen by the prover. It is derived in the circuit from
 The revoker computes $x([\mathsf{sk}]R)$, which is the same value, and so the same $k$.
 
 ## What a proof guarantees
-The public inputs of `EncryptionCircuit<N>` are, in one instance column, $[x(\mathsf{PK}), y(\mathsf{PK}), x(R), y(R), \mathsf{nonce}, c_0, \dots, c_{N-1}]$. A verifier that checks the proof against the revoker's own $\mathsf{PK}$ knows that the revoker can decrypt $(R, \mathsf{nonce}, c)$, and recovers exactly the message the prover encrypted: one $r$ cell feeds both $[r]G$ and $[r]\mathsf{PK}$, $\mathsf{PK}$ is constrained to be on the curve and not the identity, and the nonce is read from the instance. Changing any public input, or any byte of the proof, makes verification fail; the ciphertext is malleable only for someone who does not check the proof.
+The public inputs of `EncryptionCircuit<N>` are, in one instance column, $[x(\mathsf{PK}), y(\mathsf{PK}), x(R), y(R), \mathsf{nonce}, c_0, \dots, c_{N-1}, \mathsf{tag}]$. A verifier that checks the proof against the revoker's own $\mathsf{PK}$ knows that the revoker can decrypt $(R, \mathsf{nonce}, c)$, and recovers exactly the message the prover encrypted: one $r$ cell feeds both $[r]G$ and $[r]\mathsf{PK}$, $\mathsf{PK}$ is constrained to be on the curve and not the identity, and the nonce is read from the instance. Changing any public input, or any byte of the proof, makes verification fail, and a ciphertext handled without its proof is still protected by the tag (except for $R \to -R$, above).
 
 On its own the demo circuit leaves the message unconstrained, so it proves "this is decryptable by the revoker", not "this encrypts my witness". The second statement comes from an outer circuit that constrains the message cells and passes them to `EncryptChip`, as in `snarkey-core/tests/composition.rs`.
 
 Notes:
 - The ECC chip needs `halo2_gadgets` 0.5.0 or later with `CircuitVersion::AnchoredBase`: earlier versions had a soundness bug in variable-base scalar multiplication. Every earlier `halo2_gadgets` release is yanked.
 - $r = 0$ gives $R = [r]\mathsf{PK} = \mathcal{O}$ (encoded as $(0, 0)$), so the key is public. The circuit accepts it and the revoker can still decrypt, but `EncryptionCircuit::instance` refuses it, so verifiers using it reject such ciphertexts. `encrypt_to` never samples it.
-- The fixed-base tables for $G$ are checked on every `cargo test` against the condition the chip relies on ($z + y = u^2$, $z - y$ not a square); a test also pins the copy constraints the argument above rests on (one $r$ cell in both multiplications, $\mathsf{PK}$ anchored, the tag a constant).
+- The fixed-base tables for $G$ are checked on every `cargo test` against the condition the chip relies on ($z + y = u^2$, $z - y$ not a square); a test also pins the copy constraints the argument above rests on (one $r$ cell in both multiplications, $\mathsf{PK}$ anchored, the KDF tag a constant, the sponge wiring), and a fault-injection test checks that the addition gate itself rejects a wrong ciphertext.
 
 ## Code
-- `snarkey_core::circuit::gadget::EncryptChip`: the symmetric gadget. It takes the caller's cells for the key, the nonce and the message and returns the ciphertext cells, so an outer circuit can encrypt its own witnesses. `hash2` exposes the Poseidon hash.
+- `snarkey_core::circuit::gadget::EncryptChip`: the symmetric gadget. It takes the caller's cells for the key, the nonce and the message and returns the ciphertext and tag cells, so an outer circuit can encrypt its own witnesses. `hash2` exposes the Poseidon hash.
 - `snarkey_core::circuit::dh::DhChip`: in-circuit key agreement with the revoker (`R = [r]G`, `k = H(tag, x([r]PK))`), on halo2_gadgets' ECC chip. The fixed-base tables for $G$ are precomputed in `dh/generator_tables.rs`; an ignored test regenerates and compares them.
-- `snarkey_core::circuit::demo::EncryptionCircuit<N>`: both chips together, with the public inputs above and `k()` giving the smallest circuit size for `N` elements (11 up to 39 elements, measured with `proving::min_k`).
+- `snarkey_core::circuit::demo::EncryptionCircuit<N>`: both chips together, with the public inputs above and `k()` giving the smallest circuit size for `N` elements (11 up to 84 elements, 12 up to 184, measured with `proving::min_k`).
 - `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup). Verification checks the instance length and rejects trailing proof bytes.
-- `snarkey_core::encryption`: the native reference implementation: `RevokerSecretKey`, `encrypt_to`, `decrypt_as`, and the symmetric layer.
+- `snarkey_core::encryption`: the native reference implementation: `RevokerSecretKey`, `encrypt_to`, `decrypt_as` (checks the tag), the symmetric layer (`encrypt_with_nonce`, `decrypt`) and the permutation.
 
 ## Command line
 ```sh
@@ -65,6 +67,4 @@ cargo bench -p snarkey-core
 ```
 
 ## Not done yet
-- Domain separation between the seed hash $H(k, \mathsf{nonce})$ and the pad hash $H(\mathsf{seed}, i)$ (the key derivation is tagged).
 - Encoding bytes into field elements.
-- An authenticated mode (a Poseidon sponge with a tag) for ciphertexts handled without their proof.

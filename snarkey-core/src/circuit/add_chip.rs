@@ -85,8 +85,33 @@ impl<F: Field> AddInstruction<F> for AddChip {
                 b.copy_advice(|| "copy b", &mut region, self.config.b, 0)?;
 
                 let scalar_val = a.value().zip(b.value()).map(|(a, b)| *a + *b);
+                #[cfg(test)]
+                let scalar_val = scalar_val.map(|c| if tests::fault() { c + F::ONE } else { c });
                 region.assign_advice(|| "c", self.config.c, 0, || scalar_val)
             },
         )
+    }
+}
+
+/// Test-only fault injection: makes `add` assign `a + b + 1`, to check that the gate, not
+/// only the copy constraints, rejects a wrong sum.
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAULT: Cell<bool> = const { Cell::new(false) };
+    }
+
+    pub(crate) fn fault() -> bool {
+        FAULT.with(Cell::get)
+    }
+
+    /// Runs `f` with every `add` assigning `a + b + 1`.
+    pub(crate) fn with_wrong_sums<T>(f: impl FnOnce() -> T) -> T {
+        FAULT.with(|fault| fault.set(true));
+        let result = f();
+        FAULT.with(|fault| fault.set(false));
+        result
     }
 }
