@@ -77,4 +77,12 @@ cargo test --release -- --include-ignored   # also regenerate the generator tabl
 cargo bench -p snarkey-core
 cargo clippy --workspace --all-targets -- -D warnings
 ```
-CI (`.github/workflows/ci.yml`) runs the tests and clippy on stable, checks every target on Rust 1.88, and runs `cargo audit` on every pull request, on pushes to `main` and weekly; the weekly run also regenerates the fixed-base tables.
+What the tests cover:
+- `snarkey-core/src/circuit/revocable.rs`: the circuit against the native code, every public input bound, encryption to another key or with another `r` rejected, the addition gate checked by fault injection, the copy constraints the security argument rests on (mutation-tested), real proofs with every byte flipped, the circuit size at its boundaries.
+- `snarkey-core/tests/composition.rs`: the gadget inside an outer circuit with its own constraints.
+- `snarkey-core/tests/poseidon_reference_vectors.rs`: the permutation and hash against the Zcash reference vectors and upstream.
+- `snarkey-core/tests/end_to_end_vector.rs`: two pinned vectors for the whole format (small and full-width values), checked natively, by decryption and by the circuit; `tests/vectors/check_vectors.py` recomputes them independently in plain Python.
+- `snarkey-core/tests/properties.rs`: property tests for encryption, tamper detection, the revoker layer, the circuit against the native code, and the byte encoding (accepts exactly the canonical encodings).
+- `snarkey-cli/tests/cli.rs`: the built binary end to end: every command, the largest messages, a stored ciphertext and proof that must keep verifying (`tests/fixtures`), each field of a file changed to another valid value, readdressed, truncated, an old header and trailing junk, each failure checked for its exit status and message.
+
+CI (`.github/workflows/ci.yml`) runs the tests, clippy, each benchmark once and the Python vector check on stable, checks every target on Rust 1.88, and runs `cargo audit` on every pull request, on pushes to `main` and weekly; the weekly run also regenerates the fixed-base tables.

@@ -143,9 +143,17 @@ fn excerpt(line: &str) -> String {
 fn escape_controls(text: &str) -> String {
     text.chars()
         .map(|c| {
+            // Bidirectional controls and invisible formatting characters.
             let bidi = matches!(
                 c,
-                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+                    | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}'
             );
             if (c.is_control() && c != '\n' && c != '\t') || bidi {
                 c.escape_unicode().to_string()
@@ -403,7 +411,7 @@ mod tests {
         assert_eq!(escape_controls("a\u{1b}[31mb"), "a\\u{1b}[31mb");
         assert_eq!(escape_controls("line\n\tok \u{fc}"), "line\n\tok \u{fc}");
         assert_eq!(escape_controls("x\u{202e}y"), "x\\u{202e}y");
-        for c in ['\u{061c}', '\u{2028}', '\u{2029}', '\u{feff}'] {
+        for c in ['\u{00ad}', '\u{061c}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{206f}', '\u{feff}', '\u{e0041}'] {
             assert_eq!(escape_controls(&c.to_string()), c.escape_unicode().to_string());
         }
     }

@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -33,6 +33,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test --workspace --release --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Each benchmark once, as a smoke test.
+      - run: cargo bench -p snarkey-core --bench encryption_bench --bench circuit_bench --locked -- --test
+      # The end-to-end vectors, recomputed independently in plain Python.
+      - run: python3 snarkey-core/tests/vectors/check_vectors.py
       # The fast invariant test checks the fixed-base tables on every run; the weekly
       # run also regenerates them from scratch (about 2 minutes).
       - if: github.event_name == 'schedule'

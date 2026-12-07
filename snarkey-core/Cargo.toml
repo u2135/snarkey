@@ -19,6 +19,7 @@ path = "src/lib.rs"
 criterion = "0.5"
 # Upstream permutation, to cross-check the native one on random states.
 halo2_poseidon = { version = "0.2", features = ["test-dependencies"] }
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 
 [[bench]]
 name = "encryption_bench"
