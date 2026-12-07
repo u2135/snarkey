@@ -12,11 +12,15 @@ use halo2_proofs::pasta::{pallas, Fp};
 use rand::rngs::OsRng;
 use snarkey_core::{
     circuit::revocable::EncryptionCircuit,
+    encoding::{decode_bytes, encode_bytes, BYTES_PER_ELEMENT},
     encryption::{decrypt_as, encrypt_to, Ciphertext, RevokerSecretKey},
 };
 
-/// Largest supported message length (the circuit is sized per length).
-const MAX_ELEMENTS: usize = 16;
+/// Largest supported message length in field elements (the circuit is sized per
+/// length): 32 elements, or 961 bytes of text.
+const MAX_ELEMENTS: usize = 32;
+/// Longest text `--text` accepts: one length element plus 31 chunks of 31 bytes.
+const MAX_TEXT_BYTES: usize = (MAX_ELEMENTS - 1) * BYTES_PER_ELEMENT;
 /// v2: duplex-sponge ciphertext with a tag (v1 was the counter mode, without one).
 const HEADER: &str = "snarkey-ciphertext-v2";
 
@@ -44,8 +48,12 @@ enum Command {
         /// Output file (default: stdout).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Encrypt this text (UTF-8, encoded as a length element and 31-byte chunks)
+        /// instead of field elements.
+        #[arg(long, conflicts_with = "message", allow_hyphen_values = true)]
+        text: Option<String>,
         /// Message elements: decimal, or big-endian hex with a 0x prefix.
-        #[arg(required = true)]
+        #[arg(required_unless_present = "text")]
         message: Vec<String>,
     },
     /// Verify that a ciphertext file is decryptable by the given revoker.
@@ -60,6 +68,11 @@ enum Command {
         /// File holding the revoker secret key (hex), as written by `keygen`.
         #[arg(long)]
         sk_file: PathBuf,
+        /// Decode the message as text (for messages encrypted with `--text`). Succeeds
+        /// on any message that decodes as UTF-8, which does not show the sender used
+        /// `--text`. Control characters are printed escaped.
+        #[arg(long)]
+        text: bool,
         file: PathBuf,
     },
 }
@@ -123,6 +136,21 @@ fn excerpt(line: &str) -> String {
     } else {
         short
     }
+}
+
+/// Escapes control and bidirectional-formatting characters (except newline and tab), so
+/// text chosen by the prover cannot drive the revoker's terminal or disguise itself.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if (c.is_control() && c != '\n' && c != '\t') || bidi {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
 }
 
 fn show_element(x: &Fp) -> String {
@@ -220,7 +248,12 @@ macro_rules! dispatch {
             7 => $f::<7>($($args),*), 8 => $f::<8>($($args),*), 9 => $f::<9>($($args),*),
             10 => $f::<10>($($args),*), 11 => $f::<11>($($args),*), 12 => $f::<12>($($args),*),
             13 => $f::<13>($($args),*), 14 => $f::<14>($($args),*), 15 => $f::<15>($($args),*),
-            16 => $f::<16>($($args),*),
+            16 => $f::<16>($($args),*), 17 => $f::<17>($($args),*), 18 => $f::<18>($($args),*),
+            19 => $f::<19>($($args),*), 20 => $f::<20>($($args),*), 21 => $f::<21>($($args),*),
+            22 => $f::<22>($($args),*), 23 => $f::<23>($($args),*), 24 => $f::<24>($($args),*),
+            25 => $f::<25>($($args),*), 26 => $f::<26>($($args),*), 27 => $f::<27>($($args),*),
+            28 => $f::<28>($($args),*), 29 => $f::<29>($($args),*), 30 => $f::<30>($($args),*),
+            31 => $f::<31>($($args),*), 32 => $f::<32>($($args),*),
             n => Err(format!("{n} elements: supported lengths are 1 to {MAX_ELEMENTS}")),
         }
     };
@@ -257,9 +290,15 @@ fn run(cli: Cli) -> Result<(), String> {
             write_secret(&secret_out, &format!("{}\n", hex::encode(sk.to_bytes())))?;
             println!("public-key {}", hex::encode(sk.public_key().to_bytes()));
         }
-        Command::Encrypt { pk, out, message } => {
+        Command::Encrypt { pk, out, text, message } => {
             let revoker_pk = parse_point(&pk, "--pk")?;
-            let message = message.iter().map(|m| parse_message_element(m)).collect::<Result<Vec<_>, _>>()?;
+            let message = match text {
+                Some(text) if text.len() > MAX_TEXT_BYTES => {
+                    return Err(format!("the text is {} bytes, at most {MAX_TEXT_BYTES}", text.len()));
+                }
+                Some(text) => encode_bytes(text.as_bytes()),
+                None => message.iter().map(|m| parse_message_element(m)).collect::<Result<Vec<_>, _>>()?,
+            };
             let bundle = dispatch!(message.len(), encrypt_n, revoker_pk, &message)?;
             match out {
                 Some(path) => fs::write(&path, bundle.to_text()).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -270,12 +309,18 @@ fn run(cli: Cli) -> Result<(), String> {
             load_verified(&file, parse_point(&pk, "--pk")?)?;
             println!("valid");
         }
-        Command::Decrypt { sk_file, file } => {
-            let text = fs::read_to_string(&sk_file).map_err(|e| format!("{}: {e}", sk_file.display()))?;
-            let sk = RevokerSecretKey::from_bytes(decode32(&text, "--sk-file")?)
+        Command::Decrypt { sk_file, text, file } => {
+            let sk_hex = fs::read_to_string(&sk_file).map_err(|e| format!("{}: {e}", sk_file.display()))?;
+            let sk = RevokerSecretKey::from_bytes(decode32(&sk_hex, "--sk-file")?)
                 .ok_or("--sk-file: not a valid secret key")?;
             let bundle = load_verified(&file, sk.public_key())?;
             let message = decrypt_as(&sk, &bundle.ciphertext).ok_or("the authentication tag does not match")?;
+            if text {
+                let bytes = decode_bytes(&message).map_err(|e| format!("not an encoded text: {e}"))?;
+                let text = String::from_utf8(bytes).map_err(|_| "the decoded bytes are not UTF-8")?;
+                println!("{}", escape_controls(&text));
+                return Ok(());
+            }
             for m in message {
                 println!("{}", show_element(&m));
             }
@@ -335,6 +380,25 @@ mod tests {
         assert!(Bundle::from_text(&text.replacen(HEADER, "other", 1)).is_err());
         let without_proof: String = text.lines().filter(|l| !l.starts_with("proof")).map(|l| format!("{l}\n")).collect();
         assert!(Bundle::from_text(&without_proof).is_err());
+    }
+
+    #[test]
+    fn dispatch_covers_every_supported_length() {
+        fn length<const N: usize>() -> Result<usize, String> {
+            Ok(N)
+        }
+        for n in 1..=MAX_ELEMENTS {
+            assert_eq!(dispatch!(n, length,), Ok(n));
+        }
+        assert!(dispatch!(MAX_ELEMENTS + 1, length,).is_err());
+        assert_eq!(MAX_TEXT_BYTES, 961);
+    }
+
+    #[test]
+    fn controls_are_escaped() {
+        assert_eq!(escape_controls("a\u{1b}[31mb"), "a\\u{1b}[31mb");
+        assert_eq!(escape_controls("line\n\tok \u{fc}"), "line\n\tok \u{fc}");
+        assert_eq!(escape_controls("x\u{202e}y"), "x\\u{202e}y");
     }
 
     #[test]

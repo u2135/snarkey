@@ -471,7 +471,9 @@ mod tests {
         for row in 0..c.instance.len() {
             let mut tampered = c.instance.clone();
             tampered[row] += Fp::one();
-            assert!(Circ::verify(&keys, &tampered, &proof).is_err(), "row {row}");
+            let err = Circ::verify(&keys, &tampered, &proof).unwrap_err();
+            assert!(matches!(err, proving::Error::InvalidProof(_)), "row {row}: {err:?}");
+            assert!(err.to_string().starts_with("invalid proof: "), "{err}");
         }
         assert!(matches!(
             Circ::verify(&keys, &longer, &proof),

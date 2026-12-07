@@ -48,6 +48,9 @@ Notes:
 - `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup). `ProverKeys` and `VerifierKeys` keep parameters and keys together, so they cannot mismatch. Proving and verification check the instance length; verification rejects trailing proof bytes.
 - `snarkey_core::encryption`: the native reference implementation: `RevokerSecretKey`, `encrypt_to`, `decrypt_as` (checks the tag), the symmetric layer (`encrypt_with_nonce`, `decrypt`) and the permutation.
 
+## Encoding bytes
+`snarkey_core::encoding` maps bytes to field elements as $[\mathsf{len}, \mathsf{chunk}_0, \dots]$: the byte length, then 31-byte little-endian chunks, each below $2^{248} < p$ so never reduced, the last zero-padded. Decoding accepts only this exact form, so every byte string has one encoding. The circuit does not range-check message elements, so a prover can encrypt elements that do not decode (decoding then fails); an outer statement that relies on the byte structure must range-check the chunks itself.
+
 ## Command line
 ```sh
 cargo build --release
@@ -57,7 +60,14 @@ $B encrypt --pk <public-key> --out ct.txt 42 7 0x1234abcd
 $B verify  --pk <public-key> ct.txt           # valid
 $B decrypt --sk-file revoker.key ct.txt       # verifies, then prints 42 7 305441741
 ```
-Messages are 1 to 16 field elements, in decimal or as `0x`-prefixed big-endian hex; values at or above the field modulus are rejected, not reduced. `verify` and `decrypt` refuse ciphertexts addressed to another key and ciphertexts with $R = \mathcal{O}$. Each run regenerates the transparent parameters and keys for its message length (under a second at k = 11); they are not cached on disk, since `Params::read` does not check that the generators are the hash-derived ones.
+Messages are 1 to 32 field elements, in decimal or as `0x`-prefixed big-endian hex; values at or above the field modulus are rejected, not reduced. With `--text`, a UTF-8 string of up to 961 bytes is encoded instead (see "Encoding bytes" above), and `decrypt --text` decodes it:
+```sh
+$B encrypt --pk <public-key> --out ct.txt --text "hello, revoker"
+$B decrypt --sk-file revoker.key --text ct.txt   # hello, revoker
+```
+`decrypt --text` succeeds on any message that decodes as UTF-8 text, which does not show that the sender used `--text`; it prints control characters escaped (`\u{1b}`), since the text is chosen by the prover and shown on the revoker's terminal.
+
+`verify` and `decrypt` refuse ciphertexts addressed to another key and ciphertexts with $R = \mathcal{O}$. Each run regenerates the transparent parameters and keys for its message length (under a second at k = 11); they are not cached on disk, since `Params::read` does not check that the generators are the hash-derived ones.
 
 ## Tests and benchmarks
 ```sh
@@ -65,6 +75,3 @@ cargo test --release                 # all tests
 cargo test --release -- --include-ignored   # also regenerate the generator tables (about 2 minutes)
 cargo bench -p snarkey-core
 ```
-
-## Not done yet
-- Encoding bytes into field elements.
