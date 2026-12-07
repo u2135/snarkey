@@ -37,7 +37,8 @@ The public inputs of `EncryptionCircuit<N>` are, in one instance column, $[x(\ma
 On its own this circuit leaves the message unconstrained, so it proves "this is decryptable by the revoker", not "this encrypts my witness". The second statement comes from an outer circuit that constrains the message cells and passes them to `EncryptChip`, as in `snarkey-core/tests/composition.rs`.
 
 Notes:
-- The ECC chip needs `halo2_gadgets` 0.5.0 or later with `CircuitVersion::AnchoredBase`: earlier versions had a soundness bug in variable-base scalar multiplication. Every earlier `halo2_gadgets` release is yanked.
+- The ECC chip needs `halo2_gadgets` 0.5.0 or later with `CircuitVersion::AnchoredBase`: earlier versions had a soundness bug in variable-base scalar multiplication. Every earlier `halo2_gadgets` release is yanked. This crate uses `halo2_gadgets` 0.6 and `halo2_proofs` 0.4 (Rust 1.88 or later).
+- Proving is not constant-time, and never was: halo2_proofs' multi-scalar multiplication over witness polynomials is variable-time. halo2_proofs 0.4 and halo2_gadgets 0.6 (upstream's design choice) also use variable-time inversions on witness-derived values: point coordinates such as $[r]\mathsf{PK}$, the advice denominators, and the permutation and lookup products, which cover the key and message cells. Someone who can time the prover finely may learn something about its secrets ($r$, hence the key and the message). Soundness, the verifying key, the proof bytes and what a verifier learns from the proof are unaffected. The native `encrypt_to` and `decrypt_as` use only pasta_curves' constant-time scalar multiplication and `to_affine`.
 - $r = 0$ gives $R = [r]\mathsf{PK} = \mathcal{O}$ (encoded as $(0, 0)$), so the key is public. The circuit accepts it and the revoker can still decrypt, but `EncryptionCircuit::instance` refuses it, so verifiers using it reject such ciphertexts. `encrypt_to` never samples it.
 - The fixed-base tables for $G$ are checked on every `cargo test` against the condition the chip relies on ($z + y = u^2$, $z - y$ not a square); a test also pins the copy constraints the argument above rests on (one $r$ cell in both multiplications, $\mathsf{PK}$ anchored, the KDF tag a constant, the sponge wiring), and a fault-injection test checks that the addition gate itself rejects a wrong ciphertext.
 
@@ -74,4 +75,6 @@ $B decrypt --sk-file revoker.key --text ct.txt   # hello, revoker
 cargo test --release                 # all tests
 cargo test --release -- --include-ignored   # also regenerate the generator tables (about 2 minutes)
 cargo bench -p snarkey-core
+cargo clippy --workspace --all-targets -- -D warnings
 ```
+CI (`.github/workflows/ci.yml`) runs the tests and clippy on stable, checks every target on Rust 1.88, and runs `cargo audit` on every pull request, on pushes to `main` and weekly; the weekly run also regenerates the fixed-base tables.

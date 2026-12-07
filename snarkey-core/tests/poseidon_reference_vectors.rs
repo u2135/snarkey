@@ -8,7 +8,7 @@
 
 use group::ff::{Field, PrimeField};
 use halo2_gadgets::poseidon::primitives::{P128Pow5T3, Spec};
-use rand::rngs::OsRng;
+use snarkey_core::os_rng;
 use halo2_proofs::pasta::Fp;
 use snarkey_core::encryption::{hash2, permute};
 
@@ -186,7 +186,7 @@ fn hash_matches_reference_vectors() {
 fn permutation_matches_upstream_on_random_states() {
     let (round_constants, mds, _) = <P128Pow5T3 as Spec<Fp, 3, 2>>::constants();
     let fixed = [[Fp::zero(); 3], [-Fp::one(); 3], [Fp::one(), -Fp::one(), Fp::zero()]];
-    let random = (0..500).map(|_| [Fp::random(OsRng), Fp::random(OsRng), Fp::random(OsRng)]);
+    let random = (0..500).map(|_| [Fp::random(&mut os_rng()), Fp::random(&mut os_rng()), Fp::random(&mut os_rng())]);
     for state in fixed.into_iter().chain(random) {
         let mut upstream = state;
         halo2_poseidon::test_only_permute::<Fp, P128Pow5T3, 3, 2>(&mut upstream, &mds, &round_constants);

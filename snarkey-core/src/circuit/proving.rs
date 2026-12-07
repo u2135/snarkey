@@ -18,13 +18,14 @@ use halo2_proofs::{
     poly::commitment::Params,
     transcript::{Blake2bRead, Blake2bWrite, Challenge255},
 };
-use rand::{CryptoRng, RngCore};
+use rand::CryptoRng;
 
 /// Why proving or verification failed.
 #[derive(Debug)]
 pub enum Error {
-    /// The public inputs do not have the length the circuit expects. halo2 zero-pads the
-    /// instance column, so without this check `[c]` and `[c, 0]` would both verify.
+    /// The public inputs do not have the length the circuit expects. Trailing zeros do not
+    /// change halo2's instance commitment, so without this check `[c]` and `[c, 0]` would
+    /// both verify.
     InstanceLength { expected: usize, got: usize },
     /// The proof verified but had bytes left over. Without this check one proof would
     /// have unboundedly many valid encodings.
@@ -292,7 +293,7 @@ pub fn prove<C: Circuit<Fp>>(
     expected_instance_len: usize,
     circuit: C,
     instance: &[Fp],
-    rng: impl RngCore + CryptoRng,
+    rng: impl CryptoRng,
 ) -> Result<Vec<u8>, Error> {
     check_instance_len(expected_instance_len, instance)?;
     let mut transcript = Blake2bWrite::<_, _, Challenge255<_>>::init(vec![]);

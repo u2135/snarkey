@@ -9,7 +9,7 @@ use std::{fs, path::PathBuf, process::ExitCode};
 use clap::{Parser, Subcommand};
 use group::{ff::PrimeField, GroupEncoding};
 use halo2_proofs::pasta::{pallas, Fp};
-use rand::rngs::OsRng;
+use snarkey_core::os_rng;
 use snarkey_core::{
     circuit::revocable::EncryptionCircuit,
     encoding::{decode_bytes, encode_bytes, BYTES_PER_ELEMENT},
@@ -143,7 +143,10 @@ fn excerpt(line: &str) -> String {
 fn escape_controls(text: &str) -> String {
     text.chars()
         .map(|c| {
-            let bidi = matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            let bidi = matches!(
+                c,
+                '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            );
             if (c.is_control() && c != '\n' && c != '\t') || bidi {
                 c.escape_unicode().to_string()
             } else {
@@ -222,12 +225,12 @@ impl Bundle {
 
 fn encrypt_n<const N: usize>(revoker_pk: pallas::Affine, message: &[Fp]) -> Result<Bundle, String> {
     let message: [Fp; N] = message.try_into().map_err(|_| "length mismatch")?;
-    let (ciphertext, r) = encrypt_to(revoker_pk, &message, OsRng).ok_or("the public key is the identity")?;
+    let (ciphertext, r) = encrypt_to(revoker_pk, &message, os_rng()).ok_or("the public key is the identity")?;
     let instance = EncryptionCircuit::<N>::instance(revoker_pk, &ciphertext)
         .ok_or("the revoker key or the ephemeral key R is the identity")?;
     let keys = EncryptionCircuit::<N>::prover_keys().map_err(|e| format!("keygen: {e}"))?;
     let proof = EncryptionCircuit::new(revoker_pk, r, message)
-        .prove(&keys, &instance, OsRng)
+        .prove(&keys, &instance, os_rng())
         .map_err(|e| format!("prove: {e}"))?;
     Ok(Bundle { revoker_pk, ciphertext, proof })
 }
@@ -286,7 +289,7 @@ fn write_secret(path: &PathBuf, contents: &str) -> Result<(), String> {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Keygen { secret_out } => {
-            let sk = RevokerSecretKey::random(OsRng);
+            let sk = RevokerSecretKey::random(os_rng());
             write_secret(&secret_out, &format!("{}\n", hex::encode(sk.to_bytes())))?;
             println!("public-key {}", hex::encode(sk.public_key().to_bytes()));
         }
@@ -363,9 +366,9 @@ mod tests {
 
     #[test]
     fn bundle_round_trips_through_text() {
-        let sk = RevokerSecretKey::random(OsRng);
-        let message = [Fp::from(1), Fp::random(OsRng)];
-        let (ciphertext, _) = encrypt_to(sk.public_key(), &message, OsRng).unwrap();
+        let sk = RevokerSecretKey::random(os_rng());
+        let message = [Fp::from(1), Fp::random(&mut os_rng())];
+        let (ciphertext, _) = encrypt_to(sk.public_key(), &message, os_rng()).unwrap();
         let bundle = Bundle {
             revoker_pk: sk.public_key(),
             ciphertext,
@@ -391,6 +394,7 @@ mod tests {
             assert_eq!(dispatch!(n, length,), Ok(n));
         }
         assert!(dispatch!(MAX_ELEMENTS + 1, length,).is_err());
+        assert!(dispatch!(0, length,).is_err());
         assert_eq!(MAX_TEXT_BYTES, 961);
     }
 
@@ -399,11 +403,14 @@ mod tests {
         assert_eq!(escape_controls("a\u{1b}[31mb"), "a\\u{1b}[31mb");
         assert_eq!(escape_controls("line\n\tok \u{fc}"), "line\n\tok \u{fc}");
         assert_eq!(escape_controls("x\u{202e}y"), "x\\u{202e}y");
+        for c in ['\u{061c}', '\u{2028}', '\u{2029}', '\u{feff}'] {
+            assert_eq!(escape_controls(&c.to_string()), c.escape_unicode().to_string());
+        }
     }
 
     #[test]
     fn secret_key_is_not_printed_by_debug() {
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         assert_eq!(format!("{sk:?}"), "RevokerSecretKey(..)");
     }
 }

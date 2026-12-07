@@ -38,6 +38,9 @@ use crate::encryption::encryption_capacity;
 
 pub use crate::encryption::{RATE, WIDTH};
 
+/// Ciphertext cells and the tag cell returned by [`EncryptChip::encrypt`].
+pub type EncryptedCells = (Vec<AssignedCell<Fp, Fp>>, AssignedCell<Fp, Fp>);
+
 /// Configuration of [`EncryptChip`].
 #[derive(Clone, Debug)]
 pub struct EncryptConfig {
@@ -120,7 +123,7 @@ impl EncryptChip {
         key: &AssignedCell<Fp, Fp>,
         nonce: &AssignedCell<Fp, Fp>,
         message: &[AssignedCell<Fp, Fp>],
-    ) -> Result<(Vec<AssignedCell<Fp, Fp>>, AssignedCell<Fp, Fp>), Error> {
+    ) -> Result<EncryptedCells, Error> {
         let poseidon = Pow5Chip::construct(self.config.poseidon.clone());
         let add = AddChip::construct(self.config.add.clone());
 

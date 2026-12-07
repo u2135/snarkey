@@ -9,7 +9,7 @@ use halo2_proofs::{
     plonk::{Advice, Any, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, Selector},
     poly::Rotation,
 };
-use rand::rngs::OsRng;
+use snarkey_core::os_rng;
 use snarkey_core::circuit::{
     gadget::{EncryptChip, EncryptConfig},
     proving,
@@ -151,10 +151,10 @@ const OUTER_INSTANCE_LEN: usize = 7;
 
 fn outer_case<const C: bool, const E: bool>() -> (Outer<C, E>, Vec<Fp>, Fp) {
     let (key, key2, nonce, x) = (
-        Fp::random(OsRng),
-        Fp::random(OsRng),
-        Fp::random(OsRng),
-        Fp::random(OsRng),
+        Fp::random(&mut os_rng()),
+        Fp::random(&mut os_rng()),
+        Fp::random(&mut os_rng()),
+        Fp::random(&mut os_rng()),
     );
     let mut instance = vec![nonce, hash2(key, key)];
     push_sealed(&mut instance, encrypt_with_nonce(key, nonce, &[x, x * x]));
@@ -183,7 +183,7 @@ fn gadget_composes_into_outer_circuit() {
     }
 
     let keys = proving::ProverKeys::generate(OUTER_K, &Outer::<true, true>::default()).unwrap();
-    let proof = proving::prove(&keys, OUTER_INSTANCE_LEN, circuit, &instance, OsRng).unwrap();
+    let proof = proving::prove(&keys, OUTER_INSTANCE_LEN, circuit, &instance, os_rng()).unwrap();
     proving::verify(&keys.verifier(), OUTER_INSTANCE_LEN, &instance, &proof).unwrap();
     assert_eq!(
         proving::min_k(&Outer::<true, true>::default(), |config| vec![config.constants]).unwrap(),
@@ -196,7 +196,7 @@ fn outer_constraint_reaches_the_ciphertext() {
     // A witness that breaks the outer gate (x2 != x^2) but encrypts consistently fails:
     // the gadget's message cells are the outer circuit's cells.
     let (mut circuit, _, x) = outer_case::<true, true>();
-    let (key, key2, nonce) = (Fp::random(OsRng), Fp::random(OsRng), Fp::random(OsRng));
+    let (key, key2, nonce) = (Fp::random(&mut os_rng()), Fp::random(&mut os_rng()), Fp::random(&mut os_rng()));
     circuit.key = Value::known(key);
     circuit.key2 = Value::known(key2);
     circuit.nonce = Value::known(nonce);

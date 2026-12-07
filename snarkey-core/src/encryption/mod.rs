@@ -27,13 +27,13 @@
 //!
 //! `H` is Poseidon `P128Pow5T3` with `ConstantLength<2>`, identical to the circuit.
 
-use group::{ff::PrimeField, prime::PrimeCurveAffine, Curve, Group};
+use group::{ff::PrimeField, Curve, CurveAffine as _, Group};
 use halo2_gadgets::poseidon::primitives::{ConstantLength, Hash, P128Pow5T3, Spec};
 use halo2_proofs::{
     arithmetic::{Coordinates, CurveAffine, Field},
     pasta::{pallas, Fp},
 };
-use rand::{CryptoRng, RngCore};
+use rand::CryptoRng;
 
 /// Poseidon width (`P128Pow5T3`).
 pub const WIDTH: usize = 3;
@@ -101,13 +101,13 @@ fn duplex(key: Fp, nonce: Fp, input: &[Fp], direction: impl Fn(Fp, Fp) -> (Fp, F
 ///
 /// With uniform nonces, the chance that any two of `q` encryptions under one key share
 /// a nonce is about `q^2 / 2^255`.
-pub fn random_nonce(rng: impl RngCore + CryptoRng) -> Fp {
-    Fp::random(rng)
+pub fn random_nonce(mut rng: impl CryptoRng) -> Fp {
+    Fp::random(&mut rng)
 }
 
 /// Encrypts `message` under `key` with a fresh uniform nonce; returns
 /// `(nonce, ciphertext, tag)`.
-pub fn encrypt(key: Fp, message: &[Fp], rng: impl RngCore + CryptoRng) -> (Fp, Vec<Fp>, Fp) {
+pub fn encrypt(key: Fp, message: &[Fp], rng: impl CryptoRng) -> (Fp, Vec<Fp>, Fp) {
     let nonce = random_nonce(rng);
     let (ciphertext, tag) = encrypt_with_nonce(key, nonce, message);
     (nonce, ciphertext, tag)
@@ -165,7 +165,7 @@ impl std::fmt::Debug for RevokerSecretKey {
 
 impl RevokerSecretKey {
     /// Samples a nonzero secret key.
-    pub fn random(mut rng: impl RngCore + CryptoRng) -> Self {
+    pub fn random(mut rng: impl CryptoRng) -> Self {
         loop {
             let sk = pallas::Scalar::random(&mut rng);
             if !bool::from(sk.is_zero()) {
@@ -217,7 +217,7 @@ fn base_as_scalar(r: Fp) -> pallas::Scalar {
 pub fn encrypt_to(
     pk: pallas::Affine,
     message: &[Fp],
-    mut rng: impl RngCore + CryptoRng,
+    mut rng: impl CryptoRng,
 ) -> Option<(Ciphertext, Fp)> {
     if bool::from(pk.is_identity()) {
         return None;
@@ -264,12 +264,12 @@ pub fn decrypt_as(sk: &RevokerSecretKey, ciphertext: &Ciphertext) -> Option<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::rngs::OsRng;
+    use crate::os_rng;
 
     #[test]
     fn permute_matches_the_hash() {
         // H(a, b) = P([a, b, 2 * 2^64])[0] for ConstantLength<2> at rate 2.
-        let (a, b) = (Fp::random(OsRng), Fp::random(OsRng));
+        let (a, b) = (Fp::random(&mut os_rng()), Fp::random(&mut os_rng()));
         let cap = Fp::from_u128(2u128 << 64);
         assert_eq!(permute([a, b, cap])[0], hash2(a, b));
     }
@@ -283,10 +283,10 @@ mod tests {
 
     #[test]
     fn encryptions_of_the_same_message_differ() {
-        let key = Fp::random(OsRng);
+        let key = Fp::random(&mut os_rng());
         let message = [Fp::from(7), Fp::from(8)];
-        let (n1, c1, t1) = encrypt(key, &message, OsRng);
-        let (n2, c2, t2) = encrypt(key, &message, OsRng);
+        let (n1, c1, t1) = encrypt(key, &message, os_rng());
+        let (n2, c2, t2) = encrypt(key, &message, os_rng());
         assert_ne!(n1, n2);
         assert_ne!(c1, c2);
         assert_eq!(decrypt(key, n1, &c1, t1).unwrap(), message);
@@ -295,18 +295,18 @@ mod tests {
 
     #[test]
     fn revoker_round_trip() {
-        let sk = RevokerSecretKey::random(OsRng);
-        let message: Vec<Fp> = (0..3).map(|_| Fp::random(OsRng)).collect();
-        let (ct, _r) = encrypt_to(sk.public_key(), &message, OsRng).unwrap();
+        let sk = RevokerSecretKey::random(os_rng());
+        let message: Vec<Fp> = (0..3).map(|_| Fp::random(&mut os_rng())).collect();
+        let (ct, _r) = encrypt_to(sk.public_key(), &message, os_rng()).unwrap();
         assert_eq!(decrypt_as(&sk, &ct), Some(message));
-        let other = RevokerSecretKey::random(OsRng);
+        let other = RevokerSecretKey::random(os_rng());
         assert_eq!(decrypt_as(&other, &ct), None);
         assert_eq!(RevokerSecretKey::from_bytes(sk.to_bytes()), Some(sk));
     }
 
     #[test]
     fn identity_public_key_is_rejected() {
-        assert!(encrypt_to(pallas::Affine::identity(), &[Fp::one()], OsRng).is_none());
+        assert!(encrypt_to(pallas::Affine::identity(), &[Fp::one()], os_rng()).is_none());
         assert!(RevokerSecretKey::from_bytes([0; 32]).is_none());
     }
 
@@ -317,10 +317,10 @@ mod tests {
 
     #[test]
     fn round_trip_for_every_length() {
-        let key = Fp::random(OsRng);
-        let nonce = Fp::random(OsRng);
+        let key = Fp::random(&mut os_rng());
+        let nonce = Fp::random(&mut os_rng());
         for n in 0..7 {
-            let message: Vec<Fp> = (0..n).map(|_| Fp::random(OsRng)).collect();
+            let message: Vec<Fp> = (0..n).map(|_| Fp::random(&mut os_rng())).collect();
             let (ct, tag) = encrypt_with_nonce(key, nonce, &message);
             assert_eq!(ct.len(), n);
             assert_eq!(decrypt(key, nonce, &ct, tag), Some(message), "n = {n}");
@@ -329,9 +329,9 @@ mod tests {
 
     #[test]
     fn any_modification_is_detected() {
-        let key = Fp::random(OsRng);
-        let nonce = Fp::random(OsRng);
-        let message: Vec<Fp> = (0..5).map(|_| Fp::random(OsRng)).collect();
+        let key = Fp::random(&mut os_rng());
+        let nonce = Fp::random(&mut os_rng());
+        let message: Vec<Fp> = (0..5).map(|_| Fp::random(&mut os_rng())).collect();
         let (ct, tag) = encrypt_with_nonce(key, nonce, &message);
         for i in 0..ct.len() {
             let mut modified = ct.clone();
@@ -352,9 +352,9 @@ mod tests {
     fn prefixes_do_not_share_tags_or_blocks_across_lengths() {
         // The length is in the capacity element, so a 1-element and a 2-element
         // encryption under one (key, nonce) start from different states.
-        let key = Fp::random(OsRng);
-        let nonce = Fp::random(OsRng);
-        let m = [Fp::random(OsRng), Fp::random(OsRng)];
+        let key = Fp::random(&mut os_rng());
+        let nonce = Fp::random(&mut os_rng());
+        let m = [Fp::random(&mut os_rng()), Fp::random(&mut os_rng())];
         let (c1, t1) = encrypt_with_nonce(key, nonce, &m[..1]);
         let (c2, t2) = encrypt_with_nonce(key, nonce, &m);
         assert_ne!(c1[0], c2[0]);

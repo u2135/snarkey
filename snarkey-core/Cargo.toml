@@ -1,13 +1,15 @@
 [package]
 name = "snarkey-core"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+# halo2_proofs 0.4 and halo2_gadgets 0.6 need 1.88; checked in CI.
+rust-version = "1.88"
 
 [dependencies]
-halo2_proofs = "0.3.5"
-halo2_gadgets = "0.5.0"
-group = "0.13"
-rand = "0.8"
+halo2_proofs = "0.4.2"
+halo2_gadgets = "0.6.0"
+group = "0.14"
+rand = { version = "0.10", default-features = false, features = ["sys_rng"] }
 
 [lib]
 name = "snarkey_core"
@@ -16,7 +18,7 @@ path = "src/lib.rs"
 [dev-dependencies]
 criterion = "0.5"
 # Upstream permutation, to cross-check the native one on random states.
-halo2_poseidon = { version = "0.1", features = ["test-dependencies"] }
+halo2_poseidon = { version = "0.2", features = ["test-dependencies"] }
 
 [[bench]]
 name = "encryption_bench"

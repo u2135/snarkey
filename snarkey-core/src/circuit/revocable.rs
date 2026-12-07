@@ -34,8 +34,8 @@ use halo2_proofs::{
 use super::dh::{DhChip, DhConfig};
 use super::gadget::{EncryptChip, EncryptConfig};
 use super::proving::{self, ProverKeys, VerifierKeys};
-use rand::{CryptoRng, RngCore};
-use group::prime::PrimeCurveAffine;
+use rand::CryptoRng;
+use group::CurveAffine as _;
 
 use crate::encryption::{coordinates_or_zero, Ciphertext};
 
@@ -148,7 +148,7 @@ impl<const N: usize> EncryptionCircuit<N> {
         self,
         keys: &ProverKeys<Self>,
         instance: &[Fp],
-        rng: impl RngCore + CryptoRng,
+        rng: impl CryptoRng,
     ) -> Result<Vec<u8>, proving::Error> {
         proving::prove(keys, Self::INSTANCE_LEN, self, instance, rng)
     }
@@ -261,7 +261,7 @@ mod tests {
         arithmetic::Field,
         dev::{MockProver, VerifyFailure},
     };
-    use rand::rngs::OsRng;
+    use crate::os_rng;
 
     struct Case<const N: usize> {
         sk: RevokerSecretKey,
@@ -272,10 +272,10 @@ mod tests {
     }
 
     fn case<const N: usize>() -> Case<N> {
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         let pk = sk.public_key();
-        let message = [(); N].map(|_| Fp::random(OsRng));
-        let (ciphertext, r) = encrypt_to(pk, &message, OsRng).unwrap();
+        let message = [(); N].map(|_| Fp::random(&mut os_rng()));
+        let (ciphertext, r) = encrypt_to(pk, &message, os_rng()).unwrap();
         let instance = EncryptionCircuit::<N>::instance(pk, &ciphertext).unwrap();
         Case {
             sk,
@@ -343,10 +343,10 @@ mod tests {
     #[test]
     fn rejects_encryption_to_another_key() {
         // The prover encrypts to a key of its own but claims the revoker's key.
-        let revoker = RevokerSecretKey::random(OsRng).public_key();
-        let own = RevokerSecretKey::random(OsRng).public_key();
+        let revoker = RevokerSecretKey::random(os_rng()).public_key();
+        let own = RevokerSecretKey::random(os_rng()).public_key();
         let message = [Fp::from(42)];
-        let (ct, r) = encrypt_to(own, &message, OsRng).unwrap();
+        let (ct, r) = encrypt_to(own, &message, os_rng()).unwrap();
         // Witness the prover's own key, instance claims the revoker's.
         let circuit = EncryptionCircuit::new(own, r, message);
         let instance = EncryptionCircuit::<1>::instance(revoker, &ct).unwrap();
@@ -362,11 +362,11 @@ mod tests {
         // The prover witnesses m but assigns c = m + s + 1, and publishes the honest
         // encryption of m + 1: every copy constraint and the tag match, so only the
         // addition gate can reject it.
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         let pk = sk.public_key();
         let message = [Fp::from(5), Fp::from(6), Fp::from(7)];
         let shifted = message.map(|m| m + Fp::one());
-        let (r, nonce) = (Fp::random(OsRng), Fp::random(OsRng));
+        let (r, nonce) = (Fp::random(&mut os_rng()), Fp::random(&mut os_rng()));
         let ct = encrypt_to_with(pk, r, nonce, &shifted);
         let instance = EncryptionCircuit::<3>::instance(pk, &ct).unwrap();
         let circuit = EncryptionCircuit::new(pk, r, message);
@@ -401,7 +401,7 @@ mod tests {
     fn rejects_ephemeral_key_from_another_r() {
         let c = case::<1>();
         let pk = c.sk.public_key();
-        let r2 = Fp::random(OsRng);
+        let r2 = Fp::random(&mut os_rng());
         let other = encrypt_to_with(pk, r2, c.ciphertext.nonce, &c.message);
         // Publish R from r2 but prove with the original r.
         let mut instance = c.instance.clone();
@@ -425,7 +425,7 @@ mod tests {
     #[test]
     fn zero_r_is_still_decryptable_by_the_revoker() {
         // r = 0 gives R = S = identity and a public key; the revoker still decrypts.
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         let pk = sk.public_key();
         let message = [Fp::from(9)];
         let ct = encrypt_to_with(pk, Fp::zero(), Fp::from(1), &message);
@@ -453,7 +453,7 @@ mod tests {
         let prover_keys = Circ::prover_keys().unwrap();
         let keys = prover_keys.verifier();
         let c = case::<N>();
-        let proof = c.circuit.clone().prove(&prover_keys, &c.instance, OsRng).unwrap();
+        let proof = c.circuit.clone().prove(&prover_keys, &c.instance, os_rng()).unwrap();
         Circ::verify(&keys, &c.instance, &proof).unwrap();
         assert_eq!(decrypt_as(&c.sk, &c.ciphertext), Some(c.message.to_vec()));
 
@@ -464,7 +464,7 @@ mod tests {
         let mut longer = c.instance.clone();
         longer.push(Fp::zero());
         assert!(matches!(
-            c.circuit.prove(&prover_keys, &longer, OsRng),
+            c.circuit.prove(&prover_keys, &longer, os_rng()),
             Err(proving::Error::InstanceLength { .. })
         ));
 
@@ -625,7 +625,7 @@ mod tests {
 
     /// Pins the copy constraints the security argument rests on, so a refactor that
     /// witnesses `r` twice, unanchors PK or frees the KDF tag fails here, even though every
-    /// public-input tamper test would still pass. The annotations are halo2_gadgets 0.5.0's.
+    /// public-input tamper test would still pass. The annotations are halo2_gadgets' (unchanged from 0.5.0 to 0.6.0).
     #[test]
     fn security_critical_copy_constraints() {
         // N = 3: one full block and an odd tail.
