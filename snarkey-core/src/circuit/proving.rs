@@ -5,7 +5,7 @@
 //! deterministic in `k`, so a verifier regenerates them and the verifying key from the
 //! circuit shape alone.
 
-use std::{fmt, marker::PhantomData};
+use std::{fmt, io, marker::PhantomData};
 
 use halo2_proofs::{
     circuit::Value,
@@ -16,7 +16,7 @@ use halo2_proofs::{
         VerifyingKey,
     },
     poly::commitment::Params,
-    transcript::{Blake2bRead, Blake2bWrite, Challenge255},
+    transcript::{Blake2bRead, Blake2bWrite, Challenge255, Transcript},
 };
 use rand::CryptoRng;
 
@@ -279,6 +279,53 @@ impl<C: Circuit<Fp>> VerifierKeys<C> {
     /// `k`: the circuit has `2^k` rows.
     pub fn k(&self) -> u32 {
         self.params.k()
+    }
+
+    /// The verifying key's digest: the field element halo2 hashes into the transcript of
+    /// every proof for this key, so a proof verifies only against a key with the same
+    /// digest. It is a BLAKE2b hash of the key's pinned form (the evaluation domain, the
+    /// constraint system, and the fixed and permutation commitments, which also depend
+    /// on the parameters), so it changes whenever the key halo2 derives from the circuit
+    /// does, even for a rewrite that proves the same statement.
+    ///
+    /// It covers the key, not the verifier: with the same snarkey and halo2 versions, two
+    /// verifiers with the same digest accept the same proofs. Pinning it in tests catches
+    /// a change, to the circuit or to how halo2 describes it, that would invalidate
+    /// existing proofs.
+    pub fn digest(&self) -> Fp {
+        let mut capture = DigestCapture::default();
+        self.vk
+            .hash_into(&mut capture)
+            .expect("the capturing transcript does not fail");
+        match (capture.scalars.as_slice(), capture.points) {
+            ([digest], 0) => *digest,
+            _ => panic!("VerifyingKey::hash_into no longer writes exactly one scalar"),
+        }
+    }
+}
+
+/// A transcript that records what a verifying key hashes into it. halo2 keeps the key's
+/// digest private but writes it with `common_scalar`.
+#[derive(Default)]
+struct DigestCapture {
+    scalars: Vec<Fp>,
+    points: usize,
+}
+
+impl Transcript<vesta::Affine, Challenge255<vesta::Affine>> for DigestCapture {
+    fn squeeze_challenge(&mut self) -> Challenge255<vesta::Affine> {
+        // A made-up challenge would make the digest silently wrong; fail instead.
+        unreachable!("VerifyingKey::hash_into squeezed a challenge")
+    }
+
+    fn common_point(&mut self, _: vesta::Affine) -> io::Result<()> {
+        self.points += 1;
+        Ok(())
+    }
+
+    fn common_scalar(&mut self, scalar: Fp) -> io::Result<()> {
+        self.scalars.push(scalar);
+        Ok(())
     }
 }
 

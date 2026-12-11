@@ -46,7 +46,7 @@ Notes:
 - `snarkey_core::circuit::gadget::EncryptChip`: the symmetric gadget. It takes the caller's cells for the key, the nonce and the message and returns the ciphertext and tag cells, so an outer circuit can encrypt its own witnesses. `hash2` exposes the Poseidon hash.
 - `snarkey_core::circuit::dh::DhChip`: in-circuit key agreement with the revoker (`R = [r]G`, `k = H(tag, x([r]PK))`), on halo2_gadgets' ECC chip. The fixed-base tables for $G$ are precomputed in `dh/generator_tables.rs`; an ignored test regenerates and compares them.
 - `snarkey_core::circuit::revocable::EncryptionCircuit<N>`: both chips together, with the public inputs above, `k()` giving the smallest circuit size for `N` elements (11 up to 84 elements, 12 up to 184, measured with `proving::min_k`), and typed `prover_keys`, `verifier_keys`, `prove` and `verify` that check the instance length.
-- `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup). `ProverKeys` and `VerifierKeys` keep parameters and keys together, so they cannot mismatch. Proving and verification check the instance length; verification rejects trailing proof bytes.
+- `snarkey_core::circuit::proving`: real proving and verification (IPA over Vesta, no trusted setup). `ProverKeys` and `VerifierKeys` keep parameters and keys together, so they cannot mismatch. Proving and verification check the instance length; verification rejects trailing proof bytes. `VerifierKeys::digest` returns the field element halo2 hashes into the transcript of every proof for that key, so with the same snarkey and halo2 versions, two verifiers with the same digest accept the same proofs.
 - `snarkey_core::encryption`: the native reference implementation: `RevokerSecretKey`, `encrypt_to`, `decrypt_as` (checks the tag), the symmetric layer (`encrypt_with_nonce`, `decrypt`) and the permutation.
 
 ## Encoding bytes
@@ -85,7 +85,7 @@ cargo bench -p snarkey-core
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 What the tests cover:
-- `snarkey-core/src/circuit/revocable.rs`: the circuit against the native code, every public input bound, encryption to another key or with another `r` rejected, the addition gate checked by fault injection, the copy constraints the security argument rests on (mutation-tested), real proofs with every byte flipped, the circuit size at its boundaries.
+- `snarkey-core/src/circuit/revocable.rs`: the circuit against the native code, every public input bound, encryption to another key or with another `r` rejected, the addition gate checked by fault injection, the copy constraints the security argument rests on (mutation-tested), real proofs with every byte flipped, the circuit size at its boundaries, the verifying-key digest pinned for N = 1, 2, 3, 32, 84, 85 and 184 (a change there means existing proofs at that length no longer verify).
 - `snarkey-core/tests/composition.rs`: the gadget inside an outer circuit with its own constraints.
 - `snarkey-core/tests/poseidon_reference_vectors.rs`: the permutation and hash against the Zcash reference vectors and upstream.
 - `snarkey-core/tests/end_to_end_vector.rs`: two pinned vectors for the whole format (small and full-width values), checked natively, by decryption and by the circuit; `tests/vectors/check_vectors.py` recomputes them independently in plain Python.
