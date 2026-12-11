@@ -330,6 +330,50 @@ mod tests {
         check::<185>(13);
     }
 
+    /// The verifying key of every pinned length, by its digest: what each proof commits
+    /// to. N = 3 is the CLI fixture's length, 32 the CLI's largest, 84/85 straddle
+    /// k = 11/12, and 184 is the largest at k = 12.
+    ///
+    /// If this fails, proofs made before the change no longer verify at that length. After
+    /// an intended circuit change (or a halo2 upgrade that changes how a key is pinned),
+    /// bump the CLI file-format header along with these digests, rather than only
+    /// updating them.
+    ///
+    /// Passing does not show that old proofs still verify: other lengths are not checked,
+    /// and neither is anything outside the key (the instance order, the transcript, the
+    /// CLI file format). The stored CLI fixture covers those for N = 3.
+    #[test]
+    fn verifying_key_digests_are_pinned() {
+        fn digest<const N: usize>() -> (usize, String) {
+            (N, format!("{:?}", EncryptionCircuit::<N>::verifier_keys().unwrap().digest()))
+        }
+        let pinned = [
+            (1, "0x234cc829ef9fa85db1c9176b358c5def93ddf0847c1d3a5471a9cd444d8c6003"),
+            (2, "0x240764066654fe5d51160049ce94c628f3f549fc46a6d214532f13a8c71719a7"),
+            (3, "0x31b61818f1a1446e7c2665e4e711a9b2caa335c7196627af0ff7a97c3e75cfb6"),
+            (32, "0x2eef6662a381f09fbbbc442b8fe04c36bf24b9453f921933306651c5c3e770c6"),
+            (84, "0x0339929107b03195de87a80e77f845e04284f01c54a288debe30fa39bfb8bff0"),
+            (85, "0x3f64a9703d337bed2de8f50cae97926a928a1264b42a26f3b2ccbb4336edebc9"),
+            (184, "0x03e5dc3be1e0ac1c4205bc981bb949c51c70de1141c1a70728a9e31b1d16b965"),
+        ]
+        .map(|(n, d)| (n, d.to_owned()));
+        // Compared all at once, so one run shows every length that changed.
+        let actual = [
+            digest::<1>(),
+            digest::<2>(),
+            digest::<3>(),
+            digest::<32>(),
+            digest::<84>(),
+            digest::<85>(),
+            digest::<184>(),
+        ];
+        assert_eq!(actual, pinned);
+
+        // The prover's copy of the key is the same key.
+        let from_prover = EncryptionCircuit::<3>::prover_keys().unwrap().verifier().digest();
+        assert_eq!(format!("{from_prover:?}"), pinned[2].1);
+    }
+
     #[test]
     fn every_public_input_is_bound() {
         let c = case::<2>();
