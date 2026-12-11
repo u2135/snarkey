@@ -6,7 +6,10 @@ edition = "2021"
 [dependencies]
 snarkey-core = { path = "../snarkey-core" }
 clap = { version = "4.0", features = ["derive"] }
-base64 = "0.13"
+halo2_proofs = "0.3.5"
+group = "0.13"
+hex = "0.4"
+rand = "0.8"
 
 [[bin]]
 name = "snarkey-cli"

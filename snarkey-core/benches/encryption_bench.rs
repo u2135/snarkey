@@ -1,15 +1,22 @@
+//! Native (off-circuit) encryption and decryption.
 use criterion::{criterion_group, criterion_main, Criterion};
-use snarkey_core::encryption::{encrypt, decrypt};
+use halo2_proofs::{arithmetic::Field, pasta::Fp};
+use rand::rngs::OsRng;
+use snarkey_core::encryption::{decrypt, encrypt_with_nonce};
 
-fn encryption_benchmark(c: &mut Criterion) {
-    let message = "Hello, world!";
-    
-    c.bench_function("encrypt and decrypt", |b| b.iter(|| {
-        let encrypted = encrypt::encrypt_message(message);
-        let decrypted = decrypt::decrypt_message(&encrypted).unwrap();
-        assert_eq!(message, decrypted);
-    }));
+fn native(c: &mut Criterion) {
+    for n in [1usize, 4, 16] {
+        let key = Fp::random(OsRng);
+        let nonce = Fp::random(OsRng);
+        let message: Vec<Fp> = (0..n).map(|_| Fp::random(OsRng)).collect();
+        c.bench_function(&format!("native encrypt+decrypt, n = {n}"), |b| {
+            b.iter(|| {
+                let ct = encrypt_with_nonce(key, nonce, &message);
+                assert_eq!(decrypt(key, nonce, &ct), message);
+            })
+        });
+    }
 }
 
-criterion_group!(benches, encryption_benchmark);
+criterion_group!(benches, native);
 criterion_main!(benches);
