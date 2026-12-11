@@ -68,6 +68,13 @@ $B decrypt --sk-file revoker.key --text ct.txt   # hello, revoker
 ```
 `decrypt --text` succeeds on any message that decodes as UTF-8 text, which does not show that the sender used `--text`; it prints control characters escaped (`\u{1b}`), since the text is chosen by the prover and shown on the revoker's terminal.
 
+Arguments on the command line can be read by other local users (`ps`) and may be saved in the shell history, so the plaintext and the secret key can also come from a file or from stdin (`-`). `--text-file` takes the bytes exactly, including any trailing newline (`echo` adds one, `printf %s` does not), and must be UTF-8 of at most 961 bytes. Input that is empty or only whitespace is refused, since in a pipe it usually means an earlier command failed (`--text` still takes such a text). `--message-file` takes elements separated by whitespace, and names a malformed one by its position rather than printing it. `--sk-file -` lets the key stay encrypted at rest:
+```sh
+printf %s "hello, revoker" | $B encrypt --pk <public-key> --out ct.txt --text-file -
+$B encrypt --pk <public-key> --out ct.txt --message-file elements.txt
+gpg --decrypt revoker.key.gpg | $B decrypt --sk-file - --text ct.txt
+```
+
 `verify` and `decrypt` refuse ciphertexts addressed to another key and ciphertexts with $R = \mathcal{O}$. Each run regenerates the transparent parameters and keys for its message length (under a second at k = 11); they are not cached on disk, since `Params::read` does not check that the generators are the hash-derived ones.
 
 ## Tests and benchmarks
@@ -83,6 +90,6 @@ What the tests cover:
 - `snarkey-core/tests/poseidon_reference_vectors.rs`: the permutation and hash against the Zcash reference vectors and upstream.
 - `snarkey-core/tests/end_to_end_vector.rs`: two pinned vectors for the whole format (small and full-width values), checked natively, by decryption and by the circuit; `tests/vectors/check_vectors.py` recomputes them independently in plain Python.
 - `snarkey-core/tests/properties.rs`: property tests for encryption, tamper detection, the revoker layer, the circuit against the native code, and the byte encoding (accepts exactly the canonical encodings).
-- `snarkey-cli/tests/cli.rs`: the built binary end to end: every command, the largest messages, a stored ciphertext and proof that must keep verifying (`tests/fixtures`), each field of a file changed to another valid value, readdressed, truncated, an old header and trailing junk, each failure checked for its exit status and message.
+- `snarkey-cli/tests/cli.rs`: the built binary end to end: every command, the message, text and secret key read from files and stdin (size-bounded, the bound checked at its edge), the largest messages, a stored ciphertext and proof that must keep verifying (`tests/fixtures`), each field of a file changed to another valid value, readdressed, truncated, an old header and trailing junk, each failure checked for its exit status and message.
 
 CI (`.github/workflows/ci.yml`) runs the tests, clippy, each benchmark once and the Python vector check on stable, checks every target on Rust 1.88, and runs `cargo audit` on every pull request, on pushes to `main` and weekly; the weekly run also regenerates the fixed-base tables.
