@@ -1,4 +1,5 @@
-//! A standalone circuit: encryption of a witnessed message to a revoker's public key.
+//! The circuit the CLI ships: encryption of a witnessed message to a revoker's public
+//! key.
 //!
 //! Public inputs, in one instance column:
 //!
@@ -10,9 +11,11 @@
 //! | `3`     | `y(R)`                      |
 //! | `4`     | `nonce`                     |
 //! | `5 + i` | `c_i` for `i = 0..N`        |
+//! | `5 + N` | `tag`                       |
 //!
 //! Private witnesses: the ephemeral secret `r` and the message. The circuit constrains
-//! `R = [r] G`, `key = H(KDF_TAG, x([r] PK))` and `c_i = m_i + H(H(key, nonce), i)`, with
+//! `R = [r] G`, `key = H(KDF_TAG, x([r] PK))` and `(c, tag)` = the duplex-sponge
+//! encryption of the message under `key` and `nonce` (see [`EncryptChip`]), with
 //! `PK` on the curve and not the identity, and the nonce read from the instance column.
 //! So a valid proof for the revoker's `PK` guarantees that the revoker, computing
 //! `x([sk] R)`, recovers exactly the message that was encrypted.
@@ -24,15 +27,15 @@
 
 use halo2_proofs::{
     circuit::{AssignedCell, Layouter, SimpleFloorPlanner, Value},
-    pasta::{pallas, vesta, Fp},
-    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Fixed, Instance, VerifyingKey},
-    poly::commitment::Params,
+    pasta::{pallas, Fp},
+    plonk::{Advice, Circuit, Column, ConstraintSystem, Error, Fixed, Instance},
 };
 
 use super::dh::{DhChip, DhConfig};
 use super::gadget::{EncryptChip, EncryptConfig};
-use super::proving::{self, VerifyError};
-use group::prime::PrimeCurveAffine;
+use super::proving::{self, ProverKeys, VerifierKeys};
+use rand::CryptoRng;
+use group::CurveAffine as _;
 
 use crate::encryption::{coordinates_or_zero, Ciphertext};
 
@@ -69,7 +72,7 @@ impl<const N: usize> Default for EncryptionCircuit<N> {
 
 impl<const N: usize> EncryptionCircuit<N> {
     /// Number of public inputs.
-    pub const INSTANCE_LEN: usize = 5 + N;
+    pub const INSTANCE_LEN: usize = 6 + N;
     /// Rows of `x(PK)`, `y(PK)` in the instance column.
     pub const PK_ROWS: [usize; 2] = [0, 1];
     /// Rows of `x(R)`, `y(R)` in the instance column.
@@ -82,12 +85,15 @@ impl<const N: usize> EncryptionCircuit<N> {
         5 + i
     }
 
+    /// Row of the authentication tag in the instance column.
+    pub const TAG_ROW: usize = 5 + N;
+
     /// Smallest `k` (circuit has `2^k` rows) that fits `N` message elements, measured
     /// by laying out the circuit (see [`proving::min_k`]). At least 11, for the
     /// `2^10`-row range-check table.
     pub fn k() -> u32 {
         proving::min_k(&Self::default(), |config| vec![config.constants])
-            .expect("the demo circuit lays out without witnesses")
+            .expect("this circuit lays out without witnesses")
     }
 
     /// The circuit for a ciphertext produced by [`crate::encryption::encrypt_to`].
@@ -123,17 +129,41 @@ impl<const N: usize> EncryptionCircuit<N> {
         let mut instance = Vec::with_capacity(Self::INSTANCE_LEN);
         instance.extend([pk_x, pk_y, r_x, r_y, ciphertext.nonce]);
         instance.extend_from_slice(&ciphertext.body);
+        instance.push(ciphertext.tag);
         Some(instance)
     }
 
-    /// Verifies a proof for this circuit shape, checking the instance length.
-    pub fn verify(
-        params: &Params<vesta::Affine>,
-        vk: &VerifyingKey<vesta::Affine>,
+    /// Prover keys for this circuit shape.
+    pub fn prover_keys() -> Result<ProverKeys<Self>, proving::Error> {
+        ProverKeys::generate(Self::k(), &Self::default())
+    }
+
+    /// Verifier keys for this circuit shape; needs no secret.
+    pub fn verifier_keys() -> Result<VerifierKeys<Self>, proving::Error> {
+        VerifierKeys::generate(Self::k(), &Self::default())
+    }
+
+    /// Proves this circuit for the given public inputs, checking their length.
+    pub fn prove(
+        self,
+        keys: &ProverKeys<Self>,
         instance: &[Fp],
-        proof: &[u8],
-    ) -> Result<(), VerifyError> {
-        proving::verify(params, vk, Self::INSTANCE_LEN, instance, proof)
+        rng: impl CryptoRng,
+    ) -> Result<Vec<u8>, proving::Error> {
+        proving::prove(keys, Self::INSTANCE_LEN, self, instance, rng)
+    }
+
+    /// Verifies a proof for this circuit shape, checking the instance length.
+    ///
+    /// Keys are typed by circuit, so keys for another message length do not compile:
+    ///
+    /// ```compile_fail
+    /// use snarkey_core::circuit::revocable::EncryptionCircuit;
+    /// let keys = EncryptionCircuit::<1>::verifier_keys().unwrap();
+    /// EncryptionCircuit::<2>::verify(&keys, &[], &[]).unwrap();
+    /// ```
+    pub fn verify(keys: &VerifierKeys<Self>, instance: &[Fp], proof: &[u8]) -> Result<(), proving::Error> {
+        proving::verify(keys, Self::INSTANCE_LEN, instance, proof)
     }
 }
 
@@ -212,10 +242,11 @@ impl<const N: usize> Circuit<Fp> for EncryptionCircuit<N> {
         layouter.constrain_instance(big_r.inner().x().cell(), config.instance, Self::R_ROWS[0])?;
         layouter.constrain_instance(big_r.inner().y().cell(), config.instance, Self::R_ROWS[1])?;
 
-        let ciphertext = encrypt.encrypt(layouter.namespace(|| "encrypt"), &key, &nonce, &message)?;
+        let (ciphertext, tag) = encrypt.encrypt(layouter.namespace(|| "encrypt"), &key, &nonce, &message)?;
         for (i, c_i) in ciphertext.iter().enumerate() {
             layouter.constrain_instance(c_i.cell(), config.instance, Self::ciphertext_row(i))?;
         }
+        layouter.constrain_instance(tag.cell(), config.instance, Self::TAG_ROW)?;
         Ok(())
     }
 }
@@ -226,8 +257,11 @@ mod tests {
     use crate::encryption::{decrypt_as, encrypt_to, encrypt_to_with, RevokerSecretKey};
     use halo2_proofs::plonk::{Any, Assigned, Assignment, FloorPlanner, Selector};
     use std::collections::HashMap;
-    use halo2_proofs::{arithmetic::Field, dev::MockProver};
-    use rand::rngs::OsRng;
+    use halo2_proofs::{
+        arithmetic::Field,
+        dev::{MockProver, VerifyFailure},
+    };
+    use crate::os_rng;
 
     struct Case<const N: usize> {
         sk: RevokerSecretKey,
@@ -238,10 +272,10 @@ mod tests {
     }
 
     fn case<const N: usize>() -> Case<N> {
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         let pk = sk.public_key();
-        let message = [(); N].map(|_| Fp::random(OsRng));
-        let (ciphertext, r) = encrypt_to(pk, &message, OsRng).unwrap();
+        let message = [(); N].map(|_| Fp::random(&mut os_rng()));
+        let (ciphertext, r) = encrypt_to(pk, &message, os_rng()).unwrap();
         let instance = EncryptionCircuit::<N>::instance(pk, &ciphertext).unwrap();
         Case {
             sk,
@@ -264,7 +298,7 @@ mod tests {
     fn agrees_with_native<const N: usize>() {
         let c = case::<N>();
         assert!(mock(&c.circuit, c.instance), "N = {N}");
-        assert_eq!(decrypt_as(&c.sk, &c.ciphertext), c.message.to_vec());
+        assert_eq!(decrypt_as(&c.sk, &c.ciphertext), Some(c.message.to_vec()));
     }
 
     #[test]
@@ -276,8 +310,8 @@ mod tests {
 
     #[test]
     fn k_is_tight_enough() {
-        // k() must fit and k() - 1 must not, at the crossings measured with MockProver
-        // (N = 39/40, 85/86, 178/179). N = 1 needs k = 11 because of the table.
+        // k() must fit and k() - 1 must not, at the boundaries (N = 84/85, 184/185).
+        // N = 1 needs k = 11 because of the table.
         fn check<const N: usize>(expected_k: u32) {
             let c = case::<N>();
             let k = EncryptionCircuit::<N>::k();
@@ -290,12 +324,10 @@ mod tests {
             );
         }
         check::<1>(11);
-        check::<39>(11);
-        check::<40>(12);
+        check::<84>(11);
         check::<85>(12);
-        check::<86>(13);
-        check::<178>(13);
-        check::<179>(14);
+        check::<184>(12);
+        check::<185>(13);
     }
 
     #[test]
@@ -311,10 +343,10 @@ mod tests {
     #[test]
     fn rejects_encryption_to_another_key() {
         // The prover encrypts to a key of its own but claims the revoker's key.
-        let revoker = RevokerSecretKey::random(OsRng).public_key();
-        let own = RevokerSecretKey::random(OsRng).public_key();
+        let revoker = RevokerSecretKey::random(os_rng()).public_key();
+        let own = RevokerSecretKey::random(os_rng()).public_key();
         let message = [Fp::from(42)];
-        let (ct, r) = encrypt_to(own, &message, OsRng).unwrap();
+        let (ct, r) = encrypt_to(own, &message, os_rng()).unwrap();
         // Witness the prover's own key, instance claims the revoker's.
         let circuit = EncryptionCircuit::new(own, r, message);
         let instance = EncryptionCircuit::<1>::instance(revoker, &ct).unwrap();
@@ -326,10 +358,50 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_ciphertext_that_is_not_message_plus_keystream() {
+        // The prover witnesses m but assigns c = m + s + 1, and publishes the honest
+        // encryption of m + 1: every copy constraint and the tag match, so only the
+        // addition gate can reject it.
+        let sk = RevokerSecretKey::random(os_rng());
+        let pk = sk.public_key();
+        let message = [Fp::from(5), Fp::from(6), Fp::from(7)];
+        let shifted = message.map(|m| m + Fp::one());
+        let (r, nonce) = (Fp::random(&mut os_rng()), Fp::random(&mut os_rng()));
+        let ct = encrypt_to_with(pk, r, nonce, &shifted);
+        let instance = EncryptionCircuit::<3>::instance(pk, &ct).unwrap();
+        let circuit = EncryptionCircuit::new(pk, r, message);
+        let failures = crate::circuit::add_chip::tests::with_wrong_sums(|| {
+            MockProver::run(EncryptionCircuit::<3>::k(), &circuit, vec![instance.clone()])
+                .unwrap()
+                .verify()
+        })
+        .expect_err("a wrong sum must be rejected");
+        // Rejected by the addition gate, once per element, and by nothing else: if the
+        // fault stopped applying, copy-constraint failures would show up instead.
+        assert_eq!(failures.len(), 3, "{failures:?}");
+        for failure in &failures {
+            assert!(
+                matches!(failure, VerifyFailure::ConstraintNotSatisfied { constraint, .. }
+                    if constraint.to_string().contains("Field element addition")),
+                "{failure:?}"
+            );
+        }
+        // Sanity: the same instance with the shifted witness is accepted.
+        assert!(mock(&EncryptionCircuit::new(pk, r, shifted), instance));
+    }
+
+    #[test]
+    fn empty_message() {
+        let c = case::<0>();
+        assert!(mock(&c.circuit, c.instance));
+        assert_eq!(decrypt_as(&c.sk, &c.ciphertext), Some(vec![]));
+    }
+
+    #[test]
     fn rejects_ephemeral_key_from_another_r() {
         let c = case::<1>();
         let pk = c.sk.public_key();
-        let r2 = Fp::random(OsRng);
+        let r2 = Fp::random(&mut os_rng());
         let other = encrypt_to_with(pk, r2, c.ciphertext.nonce, &c.message);
         // Publish R from r2 but prove with the original r.
         let mut instance = c.instance.clone();
@@ -353,7 +425,7 @@ mod tests {
     #[test]
     fn zero_r_is_still_decryptable_by_the_revoker() {
         // r = 0 gives R = S = identity and a public key; the revoker still decrypts.
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         let pk = sk.public_key();
         let message = [Fp::from(9)];
         let ct = encrypt_to_with(pk, Fp::zero(), Fp::from(1), &message);
@@ -361,7 +433,7 @@ mod tests {
         let circuit = EncryptionCircuit::new(pk, Fp::zero(), message);
         let instance = EncryptionCircuit::<1>::instance_allowing_identity_ephemeral(pk, &ct).unwrap();
         assert!(mock(&circuit, instance));
-        assert_eq!(decrypt_as(&sk, &ct), message.to_vec());
+        assert_eq!(decrypt_as(&sk, &ct), Some(message.to_vec()));
         // Verifiers refuse it anyway, since its key is public.
         assert!(EncryptionCircuit::<1>::instance(pk, &ct).is_none());
     }
@@ -378,44 +450,57 @@ mod tests {
     fn real_proof_round_trip() {
         const N: usize = 2;
         type Circ = EncryptionCircuit<N>;
-        let (params, pk) = proving::setup(Circ::k(), &Circ::default()).unwrap();
-        let vk = pk.get_vk();
+        let prover_keys = Circ::prover_keys().unwrap();
+        let keys = prover_keys.verifier();
         let c = case::<N>();
-        let proof = proving::prove(&params, &pk, c.circuit, &c.instance, OsRng).unwrap();
-        Circ::verify(&params, vk, &c.instance, &proof).unwrap();
-        assert_eq!(decrypt_as(&c.sk, &c.ciphertext), c.message.to_vec());
+        let proof = c.circuit.clone().prove(&prover_keys, &c.instance, os_rng()).unwrap();
+        Circ::verify(&keys, &c.instance, &proof).unwrap();
+        assert_eq!(decrypt_as(&c.sk, &c.ciphertext), Some(c.message.to_vec()));
 
         // An independent verifier regenerates the parameters and verifying key.
-        let params2 = proving::params(Circ::k());
-        let vk2 = proving::keygen_vk(&params2, &Circ::default()).unwrap();
-        Circ::verify(&params2, &vk2, &c.instance, &proof).unwrap();
+        Circ::verify(&Circ::verifier_keys().unwrap(), &c.instance, &proof).unwrap();
+
+        // prove checks the instance length up front, like verify.
+        let mut longer = c.instance.clone();
+        longer.push(Fp::zero());
+        assert!(matches!(
+            c.circuit.prove(&prover_keys, &longer, os_rng()),
+            Err(proving::Error::InstanceLength { .. })
+        ));
 
         for row in 0..c.instance.len() {
             let mut tampered = c.instance.clone();
             tampered[row] += Fp::one();
-            assert!(Circ::verify(&params, vk, &tampered, &proof).is_err(), "row {row}");
+            let err = Circ::verify(&keys, &tampered, &proof).unwrap_err();
+            assert!(matches!(err, proving::Error::InvalidProof(_)), "row {row}: {err:?}");
+            assert!(err.to_string().starts_with("invalid proof: "), "{err}");
         }
-        let mut longer = c.instance.clone();
-        longer.push(Fp::zero());
         assert!(matches!(
-            Circ::verify(&params, vk, &longer, &proof),
-            Err(VerifyError::InstanceLength { .. })
+            Circ::verify(&keys, &longer, &proof),
+            Err(proving::Error::InstanceLength { .. })
         ));
 
         for i in 0..proof.len() {
             for bit in [0x01u8, 0x80] {
                 let mut tampered = proof.clone();
                 tampered[i] ^= bit;
-                assert!(Circ::verify(&params, vk, &c.instance, &tampered).is_err(), "byte {i}");
+                assert!(Circ::verify(&keys, &c.instance, &tampered).is_err(), "byte {i}");
             }
         }
-        assert!(Circ::verify(&params, vk, &c.instance, &proof[..proof.len() - 1]).is_err());
+        assert!(Circ::verify(&keys, &c.instance, &proof[..proof.len() - 1]).is_err());
         let mut extended = proof.clone();
         extended.push(0);
         assert!(matches!(
-            Circ::verify(&params, vk, &c.instance, &extended),
-            Err(VerifyError::TrailingBytes(1))
+            Circ::verify(&keys, &c.instance, &extended),
+            Err(proving::Error::TrailingBytes(1))
         ));
+    }
+
+    #[test]
+    fn too_small_k_is_a_clear_error() {
+        let err = ProverKeys::generate(EncryptionCircuit::<1>::k() - 1, &EncryptionCircuit::<1>::default())
+            .unwrap_err();
+        assert!(err.to_string().contains("too small"), "{err}");
     }
 
     /// Records the equality classes the layout creates, with each cell's annotation.
@@ -540,17 +625,19 @@ mod tests {
 
     /// Pins the copy constraints the security argument rests on, so a refactor that
     /// witnesses `r` twice, unanchors PK or frees the KDF tag fails here, even though every
-    /// public-input tamper test would still pass. The annotations are halo2_gadgets 0.5.0's.
+    /// public-input tamper test would still pass. The annotations are halo2_gadgets' (unchanged from 0.5.0 to 0.6.0).
     #[test]
     fn security_critical_copy_constraints() {
+        // N = 3: one full block and an odd tail.
+        type Circ = EncryptionCircuit<3>;
         let mut cs = ConstraintSystem::default();
-        let config = EncryptionCircuit::<1>::configure(&mut cs);
+        let config = Circ::configure(&mut cs);
         let constants = vec![config.constants];
         let instance: Column<Any> = config.instance.into();
         let mut graph = CopyGraph::default();
         <SimpleFloorPlanner as FloorPlanner>::synthesize(
             &mut graph,
-            &EncryptionCircuit::<1>::default(),
+            &Circ::default(),
             config,
             constants,
         )
@@ -569,18 +656,18 @@ mod tests {
 
         // PK is the public input and is anchored as the base of the incomplete-addition
         // loop (the halo2_gadgets 0.5.0 soundness fix).
-        let pk_x = graph.class_of((instance, EncryptionCircuit::<1>::PK_ROWS[0]));
+        let pk_x = graph.class_of((instance, Circ::PK_ROWS[0]));
         assert!(pk_x.iter().any(|n| n == "anchor x_p to base"), "{pk_x:?}");
-        let pk_y = graph.class_of((instance, EncryptionCircuit::<1>::PK_ROWS[1]));
+        let pk_y = graph.class_of((instance, Circ::PK_ROWS[1]));
         assert!(pk_y.iter().any(|n| n == "anchor y_p to base"), "{pk_y:?}");
 
         // R, the nonce and the ciphertext reach the instance column, from the cells that
         // compute them.
         let named = [
-            (EncryptionCircuit::<1>::R_ROWS[0], "x_r"),
-            (EncryptionCircuit::<1>::R_ROWS[1], "y_r"),
-            (EncryptionCircuit::<1>::NONCE_ROW, "nonce"),
-            (EncryptionCircuit::<1>::ciphertext_row(0), "c"),
+            (Circ::R_ROWS[0], "x_r"),
+            (Circ::R_ROWS[1], "y_r"),
+            (Circ::NONCE_ROW, "nonce"),
+            (Circ::ciphertext_row(0), "c"),
         ];
         for (row, name) in named {
             let class = graph.class_of((instance, row));
@@ -591,30 +678,50 @@ mod tests {
         let tag = graph.cell_named("KDF tag");
         assert!(graph.class_contains_fixed(tag), "the KDF tag is not tied to a constant");
 
-        // Hash wiring, in layout order (Poseidon calls its inputs "load input_0/1" and
-        // its output "round_64 state_0"): hash 0 is the KDF, hash 1 the seed, hash 2 the
-        // first pad. A free cell anywhere in this chain would let the prover choose the key.
-        let input = |graph: &CopyGraph, hash: usize, i: usize| graph.nth_named(&format!("load input_{i}"), hash);
-        let output = |graph: &CopyGraph, hash: usize| graph.nth_named("round_64 state_0", hash);
+        // Poseidon wiring, in layout order. Each permutation copies its input state into
+        // "load state_0/1/2" and its output is "round_64 state_0/1/2"; the KDF hash's
+        // inputs are "load input_0/1". Permutation 0 is the KDF, 1 the sponge's first
+        // (key, nonce, capacity), 2 and 3 follow the two blocks. A free cell anywhere in
+        // this chain would let the prover choose the key or the ciphertext.
+        let input = |graph: &CopyGraph, i: usize| graph.nth_named(&format!("load input_{i}"), 0);
+        let output = |graph: &CopyGraph, perm: usize, i: usize| graph.nth_named(&format!("round_64 state_{i}"), perm);
+        // The sponge's permutations load their state after the KDF's absorb region and
+        // permutation (two "load state" groups).
+        let state_in = |graph: &CopyGraph, perm: usize, i: usize| graph.nth_named(&format!("load state_{i}"), perm + 1);
+
         // KDF: H(tag, x(S)), with x(S) the output of the variable-base multiplication.
-        let (kdf_in_0, kdf_in_1) = (input(&graph, 0, 0), input(&graph, 0, 1));
-        assert!(graph.same_class(kdf_in_0, tag), "KDF input 0 is not the tag");
+        assert!(graph.same_class(input(&graph, 0), tag), "KDF input 0 is not the tag");
+        let kdf_in_1 = input(&graph, 1);
         let kdf_in_1_class = graph.class_of(kdf_in_1);
         assert!(kdf_in_1_class.iter().any(|n| n == "x_r"), "KDF input 1 is not x(S): {kdf_in_1_class:?}");
+        assert!(!graph.same_class(kdf_in_1, (instance, Circ::R_ROWS[0])), "KDF input 1 is x(R), not x(S)");
+
+        // Sponge start: P(key, nonce, capacity), key = the KDF output.
+        assert!(graph.same_class(state_in(&graph, 1, 0), output(&graph, 0, 0)), "sponge key is not the KDF output");
         assert!(
-            !graph.same_class(kdf_in_1, (instance, EncryptionCircuit::<1>::R_ROWS[0])),
-            "KDF input 1 is x(R), not x(S)"
+            graph.same_class(state_in(&graph, 1, 1), (instance, Circ::NONCE_ROW)),
+            "sponge nonce is not the public nonce"
         );
-        // Seed: H(key, nonce), with key the KDF output.
-        let (seed_in_0, seed_in_1) = (input(&graph, 1, 0), input(&graph, 1, 1));
-        assert!(graph.same_class(seed_in_0, output(&graph, 0)), "seed input 0 is not the KDF output");
-        assert!(
-            graph.same_class(seed_in_1, (instance, EncryptionCircuit::<1>::NONCE_ROW)),
-            "seed input 1 is not the public nonce"
-        );
-        // Pad 0: H(seed, 0), with the counter a constant.
-        let (pad_in_0, pad_in_1) = (input(&graph, 2, 0), input(&graph, 2, 1));
-        assert!(graph.same_class(pad_in_0, output(&graph, 1)), "pad input 0 is not the seed");
-        assert!(graph.class_contains_fixed(pad_in_1), "the counter is not a constant");
+        let capacity = state_in(&graph, 1, 2);
+        assert!(graph.class_contains_fixed(capacity), "the capacity element is not a constant");
+
+        // Keystream: c_0 and c_1 add the rate words of permutation 1, c_2 the first rate
+        // word of permutation 2 (AddChip copies its second operand as "copy b").
+        let keystream = |graph: &CopyGraph, i: usize| graph.nth_named("copy b", i);
+        assert!(graph.same_class(keystream(&graph, 0), output(&graph, 1, 0)), "c_0 keystream");
+        assert!(graph.same_class(keystream(&graph, 1), output(&graph, 1, 1)), "c_1 keystream");
+        assert!(graph.same_class(keystream(&graph, 2), output(&graph, 2, 0)), "c_2 keystream");
+
+        // Duplex: block 0's ciphertext replaces the rate, the capacity carries over.
+        assert!(graph.same_class(state_in(&graph, 2, 0), (instance, Circ::ciphertext_row(0))), "c_0 not absorbed");
+        assert!(graph.same_class(state_in(&graph, 2, 1), (instance, Circ::ciphertext_row(1))), "c_1 not absorbed");
+        assert!(graph.same_class(state_in(&graph, 2, 2), output(&graph, 1, 2)), "capacity not carried");
+        // Odd tail: c_2 replaces rate word 0, rate word 1 carries over.
+        assert!(graph.same_class(state_in(&graph, 3, 0), (instance, Circ::ciphertext_row(2))), "c_2 not absorbed");
+        assert!(graph.same_class(state_in(&graph, 3, 1), output(&graph, 2, 1)), "rate word 1 not carried");
+        assert!(graph.same_class(state_in(&graph, 3, 2), output(&graph, 2, 2)), "capacity not carried");
+
+        // Tag: the first rate word of the last permutation.
+        assert!(graph.same_class((instance, Circ::TAG_ROW), output(&graph, 3, 0)), "tag is not the final squeeze");
     }
 }

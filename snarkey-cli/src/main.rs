@@ -9,15 +9,20 @@ use std::{fs, path::PathBuf, process::ExitCode};
 use clap::{Parser, Subcommand};
 use group::{ff::PrimeField, GroupEncoding};
 use halo2_proofs::pasta::{pallas, Fp};
-use rand::rngs::OsRng;
+use snarkey_core::os_rng;
 use snarkey_core::{
-    circuit::{demo::EncryptionCircuit, proving},
+    circuit::revocable::EncryptionCircuit,
+    encoding::{decode_bytes, encode_bytes, BYTES_PER_ELEMENT},
     encryption::{decrypt_as, encrypt_to, Ciphertext, RevokerSecretKey},
 };
 
-/// Largest supported message length (the circuit is sized per length).
-const MAX_ELEMENTS: usize = 16;
-const HEADER: &str = "snarkey-ciphertext-v1";
+/// Largest supported message length in field elements (the circuit is sized per
+/// length): 32 elements, or 961 bytes of text.
+const MAX_ELEMENTS: usize = 32;
+/// Longest text `--text` accepts: one length element plus 31 chunks of 31 bytes.
+const MAX_TEXT_BYTES: usize = (MAX_ELEMENTS - 1) * BYTES_PER_ELEMENT;
+/// v2: duplex-sponge ciphertext with a tag (v1 was the counter mode, without one).
+const HEADER: &str = "snarkey-ciphertext-v2";
 
 #[derive(Parser)]
 #[command(name = "snarkey-cli", version, about = "Encryption to a revoker with a halo2 proof")]
@@ -43,8 +48,12 @@ enum Command {
         /// Output file (default: stdout).
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Encrypt this text (UTF-8, encoded as a length element and 31-byte chunks)
+        /// instead of field elements.
+        #[arg(long, conflicts_with = "message", allow_hyphen_values = true)]
+        text: Option<String>,
         /// Message elements: decimal, or big-endian hex with a 0x prefix.
-        #[arg(required = true)]
+        #[arg(required_unless_present = "text")]
         message: Vec<String>,
     },
     /// Verify that a ciphertext file is decryptable by the given revoker.
@@ -59,6 +68,11 @@ enum Command {
         /// File holding the revoker secret key (hex), as written by `keygen`.
         #[arg(long)]
         sk_file: PathBuf,
+        /// Decode the message as text (for messages encrypted with `--text`). Succeeds
+        /// on any message that decodes as UTF-8, which does not show the sender used
+        /// `--text`. Control characters are printed escaped.
+        #[arg(long)]
+        text: bool,
         file: PathBuf,
     },
 }
@@ -124,6 +138,32 @@ fn excerpt(line: &str) -> String {
     }
 }
 
+/// Escapes control and bidirectional-formatting characters (except newline and tab), so
+/// text chosen by the prover cannot drive the revoker's terminal or disguise itself.
+fn escape_controls(text: &str) -> String {
+    text.chars()
+        .map(|c| {
+            // Bidirectional controls and invisible formatting characters.
+            let bidi = matches!(
+                c,
+                '\u{00ad}'
+                    | '\u{061c}'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{2028}'..='\u{202e}'
+                    | '\u{2060}'..='\u{206f}'
+                    | '\u{feff}'
+                    | '\u{e0001}'
+                    | '\u{e0020}'..='\u{e007f}'
+            );
+            if (c.is_control() && c != '\n' && c != '\t') || bidi {
+                c.escape_unicode().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
 fn show_element(x: &Fp) -> String {
     let repr = x.to_repr();
     if repr[8..].iter().all(|b| *b == 0) {
@@ -142,6 +182,7 @@ impl Bundle {
         for c in &self.ciphertext.body {
             out += &format!("c {}\n", hex::encode(c.to_repr()));
         }
+        out += &format!("tag {}\n", hex::encode(self.ciphertext.tag.to_repr()));
         out += &format!("proof {}\n", hex::encode(&self.proof));
         out
     }
@@ -161,7 +202,12 @@ impl Bundle {
         let ephemeral = parse_point(&field("ephemeral")?, "ephemeral")?;
         let nonce = parse_fp(&field("nonce")?, "nonce")?;
         let rest: Vec<&str> = lines.collect();
-        let (proof_line, body_lines) = rest.split_last().ok_or("missing proof")?;
+        let (proof_line, rest) = rest.split_last().ok_or("missing proof")?;
+        let (tag_line, body_lines) = rest.split_last().ok_or("missing tag")?;
+        let tag = parse_fp(
+            tag_line.strip_prefix("tag ").ok_or(format!("expected tag, got {:?}", excerpt(tag_line)))?,
+            "tag",
+        )?;
         let body = body_lines
             .iter()
             .map(|l| {
@@ -174,7 +220,12 @@ impl Bundle {
             .map_err(|e| format!("proof: {e}"))?;
         Ok(Self {
             revoker_pk,
-            ciphertext: Ciphertext { ephemeral, nonce, body },
+            ciphertext: Ciphertext {
+                ephemeral,
+                nonce,
+                body,
+                tag,
+            },
             proof,
         })
     }
@@ -182,23 +233,21 @@ impl Bundle {
 
 fn encrypt_n<const N: usize>(revoker_pk: pallas::Affine, message: &[Fp]) -> Result<Bundle, String> {
     let message: [Fp; N] = message.try_into().map_err(|_| "length mismatch")?;
-    let (ciphertext, r) = encrypt_to(revoker_pk, &message, OsRng).ok_or("the public key is the identity")?;
+    let (ciphertext, r) = encrypt_to(revoker_pk, &message, os_rng()).ok_or("the public key is the identity")?;
     let instance = EncryptionCircuit::<N>::instance(revoker_pk, &ciphertext)
         .ok_or("the revoker key or the ephemeral key R is the identity")?;
-    let (params, pk) = proving::setup(EncryptionCircuit::<N>::k(), &EncryptionCircuit::<N>::default())
-        .map_err(|e| format!("keygen: {e:?}"))?;
-    let proof = proving::prove(&params, &pk, EncryptionCircuit::new(revoker_pk, r, message), &instance, OsRng)
-        .map_err(|e| format!("prove: {e:?}"))?;
+    let keys = EncryptionCircuit::<N>::prover_keys().map_err(|e| format!("keygen: {e}"))?;
+    let proof = EncryptionCircuit::new(revoker_pk, r, message)
+        .prove(&keys, &instance, os_rng())
+        .map_err(|e| format!("prove: {e}"))?;
     Ok(Bundle { revoker_pk, ciphertext, proof })
 }
 
 fn verify_n<const N: usize>(bundle: &Bundle) -> Result<(), String> {
     let instance = EncryptionCircuit::<N>::instance(bundle.revoker_pk, &bundle.ciphertext)
         .ok_or("the revoker key or the ephemeral key R is the identity")?;
-    let k = EncryptionCircuit::<N>::k();
-    let params = proving::params(k);
-    let vk = proving::keygen_vk(&params, &EncryptionCircuit::<N>::default()).map_err(|e| format!("keygen: {e:?}"))?;
-    EncryptionCircuit::<N>::verify(&params, &vk, &instance, &bundle.proof).map_err(|e| e.to_string())
+    let keys = EncryptionCircuit::<N>::verifier_keys().map_err(|e| format!("keygen: {e}"))?;
+    EncryptionCircuit::<N>::verify(&keys, &instance, &bundle.proof).map_err(|e| e.to_string())
 }
 
 /// Calls `$f::<N>($args)` with `N` the runtime length `$n`, for `N` in `1..=MAX_ELEMENTS`.
@@ -210,7 +259,12 @@ macro_rules! dispatch {
             7 => $f::<7>($($args),*), 8 => $f::<8>($($args),*), 9 => $f::<9>($($args),*),
             10 => $f::<10>($($args),*), 11 => $f::<11>($($args),*), 12 => $f::<12>($($args),*),
             13 => $f::<13>($($args),*), 14 => $f::<14>($($args),*), 15 => $f::<15>($($args),*),
-            16 => $f::<16>($($args),*),
+            16 => $f::<16>($($args),*), 17 => $f::<17>($($args),*), 18 => $f::<18>($($args),*),
+            19 => $f::<19>($($args),*), 20 => $f::<20>($($args),*), 21 => $f::<21>($($args),*),
+            22 => $f::<22>($($args),*), 23 => $f::<23>($($args),*), 24 => $f::<24>($($args),*),
+            25 => $f::<25>($($args),*), 26 => $f::<26>($($args),*), 27 => $f::<27>($($args),*),
+            28 => $f::<28>($($args),*), 29 => $f::<29>($($args),*), 30 => $f::<30>($($args),*),
+            31 => $f::<31>($($args),*), 32 => $f::<32>($($args),*),
             n => Err(format!("{n} elements: supported lengths are 1 to {MAX_ELEMENTS}")),
         }
     };
@@ -243,13 +297,19 @@ fn write_secret(path: &PathBuf, contents: &str) -> Result<(), String> {
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
         Command::Keygen { secret_out } => {
-            let sk = RevokerSecretKey::random(OsRng);
+            let sk = RevokerSecretKey::random(os_rng());
             write_secret(&secret_out, &format!("{}\n", hex::encode(sk.to_bytes())))?;
             println!("public-key {}", hex::encode(sk.public_key().to_bytes()));
         }
-        Command::Encrypt { pk, out, message } => {
+        Command::Encrypt { pk, out, text, message } => {
             let revoker_pk = parse_point(&pk, "--pk")?;
-            let message = message.iter().map(|m| parse_message_element(m)).collect::<Result<Vec<_>, _>>()?;
+            let message = match text {
+                Some(text) if text.len() > MAX_TEXT_BYTES => {
+                    return Err(format!("the text is {} bytes, at most {MAX_TEXT_BYTES}", text.len()));
+                }
+                Some(text) => encode_bytes(text.as_bytes()),
+                None => message.iter().map(|m| parse_message_element(m)).collect::<Result<Vec<_>, _>>()?,
+            };
             let bundle = dispatch!(message.len(), encrypt_n, revoker_pk, &message)?;
             match out {
                 Some(path) => fs::write(&path, bundle.to_text()).map_err(|e| format!("{}: {e}", path.display()))?,
@@ -260,12 +320,19 @@ fn run(cli: Cli) -> Result<(), String> {
             load_verified(&file, parse_point(&pk, "--pk")?)?;
             println!("valid");
         }
-        Command::Decrypt { sk_file, file } => {
-            let text = fs::read_to_string(&sk_file).map_err(|e| format!("{}: {e}", sk_file.display()))?;
-            let sk = RevokerSecretKey::from_bytes(decode32(&text, "--sk-file")?)
+        Command::Decrypt { sk_file, text, file } => {
+            let sk_hex = fs::read_to_string(&sk_file).map_err(|e| format!("{}: {e}", sk_file.display()))?;
+            let sk = RevokerSecretKey::from_bytes(decode32(&sk_hex, "--sk-file")?)
                 .ok_or("--sk-file: not a valid secret key")?;
             let bundle = load_verified(&file, sk.public_key())?;
-            for m in decrypt_as(&sk, &bundle.ciphertext) {
+            let message = decrypt_as(&sk, &bundle.ciphertext).ok_or("the authentication tag does not match")?;
+            if text {
+                let bytes = decode_bytes(&message).map_err(|e| format!("not an encoded text: {e}"))?;
+                let text = String::from_utf8(bytes).map_err(|_| "the decoded bytes are not UTF-8")?;
+                println!("{}", escape_controls(&text));
+                return Ok(());
+            }
+            for m in message {
                 println!("{}", show_element(&m));
             }
         }
@@ -307,9 +374,9 @@ mod tests {
 
     #[test]
     fn bundle_round_trips_through_text() {
-        let sk = RevokerSecretKey::random(OsRng);
-        let message = [Fp::from(1), Fp::random(OsRng)];
-        let (ciphertext, _) = encrypt_to(sk.public_key(), &message, OsRng).unwrap();
+        let sk = RevokerSecretKey::random(os_rng());
+        let message = [Fp::from(1), Fp::random(&mut os_rng())];
+        let (ciphertext, _) = encrypt_to(sk.public_key(), &message, os_rng()).unwrap();
         let bundle = Bundle {
             revoker_pk: sk.public_key(),
             ciphertext,
@@ -327,8 +394,31 @@ mod tests {
     }
 
     #[test]
+    fn dispatch_covers_every_supported_length() {
+        fn length<const N: usize>() -> Result<usize, String> {
+            Ok(N)
+        }
+        for n in 1..=MAX_ELEMENTS {
+            assert_eq!(dispatch!(n, length,), Ok(n));
+        }
+        assert!(dispatch!(MAX_ELEMENTS + 1, length,).is_err());
+        assert!(dispatch!(0, length,).is_err());
+        assert_eq!(MAX_TEXT_BYTES, 961);
+    }
+
+    #[test]
+    fn controls_are_escaped() {
+        assert_eq!(escape_controls("a\u{1b}[31mb"), "a\\u{1b}[31mb");
+        assert_eq!(escape_controls("line\n\tok \u{fc}"), "line\n\tok \u{fc}");
+        assert_eq!(escape_controls("x\u{202e}y"), "x\\u{202e}y");
+        for c in ['\u{00ad}', '\u{061c}', '\u{2028}', '\u{2029}', '\u{2060}', '\u{206f}', '\u{feff}', '\u{e0041}'] {
+            assert_eq!(escape_controls(&c.to_string()), c.escape_unicode().to_string());
+        }
+    }
+
+    #[test]
     fn secret_key_is_not_printed_by_debug() {
-        let sk = RevokerSecretKey::random(OsRng);
+        let sk = RevokerSecretKey::random(os_rng());
         assert_eq!(format!("{sk:?}"), "RevokerSecretKey(..)");
     }
 }
